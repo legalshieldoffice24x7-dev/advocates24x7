@@ -1,0 +1,1047 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Startup connectivity validation document
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives & Authoritative RBAC Helpers
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'legalshieldoffice24x7@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isCoordinator() {
+      return isVerified() && (
+        isAdmin() ||
+        exists(/databases/$(database)/documents/coordinators/$(request.auth.uid))
+      );
+    }
+
+    function isAdvocate() {
+      return isVerified() && exists(/databases/$(database)/documents/verifiedAdvocates/$(request.auth.uid));
+    }
+
+    function advocateProfileId() {
+      return get(/databases/$(database)/documents/verifiedAdvocates/$(request.auth.uid)).data.advocateId;
+    }
+
+    function isAssignedAdvocate(docData) {
+      return isAdvocate()
+        && ('assignedAdvocateId' in docData)
+        && docData.assignedAdvocateId == advocateProfileId();
+    }
+
+    function isNonEmptyString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Synchronized with firebase-blueprint.json)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'phone', 'city', 'state',
+          'preferredLanguage', 'role', 'linkedAdvocateId', 'barCouncilId',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && isNonEmptyString(data.displayName, 1, 120)
+        && isNonEmptyString(data.email, 3, 160)
+        && (!data.keys().hasAny(['phone']) || isOptionalString(data.phone, 24))
+        && (!data.keys().hasAny(['city']) || isOptionalString(data.city, 80))
+        && (!data.keys().hasAny(['state']) || isOptionalString(data.state, 80))
+        && (!data.keys().hasAny(['preferredLanguage']) || isOptionalString(data.preferredLanguage, 40))
+        && data.role in ['client', 'advocate', 'coordinator', 'admin']
+        && (!data.keys().hasAny(['linkedAdvocateId']) || isOptionalString(data.linkedAdvocateId, 64))
+        && (!data.keys().hasAny(['barCouncilId']) || isOptionalString(data.barCouncilId, 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoleGrant(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'assignedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'assignedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && isNonEmptyString(data.email, 3, 160)
+        && isNonEmptyString(data.displayName, 1, 120)
+        && isValidId(data.assignedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidVerifiedAdvocateGrant(data) {
+      return data.keys().hasAll(['uid', 'advocateId', 'barCouncilId', 'fullName', 'verifiedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'advocateId', 'barCouncilId', 'fullName', 'verifiedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && isValidId(data.advocateId)
+        && isNonEmptyString(data.advocateId, 1, 64)
+        && isNonEmptyString(data.barCouncilId, 3, 64)
+        && isNonEmptyString(data.fullName, 2, 120)
+        && isValidId(data.verifiedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidEmergencyCase(data) {
+      return data.keys().hasAll([
+          'caseRef', 'userId', 'issueType', 'applicantName', 'mobile', 'city', 'state',
+          'natureOfEmergency', 'description', 'preferredLanguage', 'locationConsent',
+          'status', 'callbackRequested', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'caseRef', 'userId', 'issueType', 'applicantName', 'mobile', 'city', 'state',
+          'policeStation', 'natureOfEmergency', 'description', 'preferredLanguage',
+          'locationConsent', 'locationSummary', 'status', 'assignedAdvocateId',
+          'assignedAdvocateName', 'callbackRequested', 'estimatedResponseWindow',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.caseRef)
+        && isNonEmptyString(data.caseRef, 6, 48)
+        && isValidId(data.userId)
+        && data.issueType in [
+          'Police Station Assistance',
+          'Arrest or Detention',
+          'FIR Related Assistance',
+          'Criminal Case Assistance',
+          'Bail Assistance',
+          'Family Emergency',
+          'Property Dispute',
+          'Domestic Violence Related Legal Assistance',
+          'Accident and Criminal Liability',
+          'Court Notice or Summons',
+          'Cyber Crime',
+          'Other Urgent Legal Issue'
+        ]
+        && isNonEmptyString(data.applicantName, 2, 120)
+        && isNonEmptyString(data.mobile, 10, 20)
+        && isNonEmptyString(data.city, 2, 80)
+        && isNonEmptyString(data.state, 2, 80)
+        && (!data.keys().hasAny(['policeStation']) || isOptionalString(data.policeStation, 160))
+        && isNonEmptyString(data.natureOfEmergency, 3, 160)
+        && isNonEmptyString(data.description, 10, 2000)
+        && isNonEmptyString(data.preferredLanguage, 2, 40)
+        && data.locationConsent is bool
+        && (!data.keys().hasAny(['locationSummary']) || isOptionalString(data.locationSummary, 120))
+        && data.status in [
+          'REQUEST RECEIVED',
+          'ADVOCATE SEARCHING',
+          'ADVOCATE ASSIGNED',
+          'CALLBACK IN PROGRESS',
+          'CONSULTATION COMPLETED',
+          'CASE REFERRED'
+        ]
+        && (!data.keys().hasAny(['assignedAdvocateId']) || isOptionalString(data.assignedAdvocateId, 64))
+        && (!data.keys().hasAny(['assignedAdvocateName']) || isOptionalString(data.assignedAdvocateName, 120))
+        && data.callbackRequested is bool
+        && (!data.keys().hasAny(['estimatedResponseWindow']) || isOptionalString(data.estimatedResponseWindow, 80))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmergencyActivityLog(data) {
+      return data.keys().hasAll(['authorId', 'actorRole', 'status', 'note', 'createdAt'])
+        && data.keys().hasOnly(['authorId', 'actorRole', 'status', 'note', 'createdAt'])
+        && isValidId(data.authorId)
+        && data.actorRole in ['client', 'operations', 'advocate']
+        && isNonEmptyString(data.status, 2, 64)
+        && isNonEmptyString(data.note, 2, 600)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCaseMessage(data) {
+      return data.keys().hasAll(['senderId', 'senderName', 'senderRole', 'body', 'createdAt'])
+        && data.keys().hasOnly(['senderId', 'senderName', 'senderRole', 'body', 'createdAt'])
+        && isValidId(data.senderId)
+        && isNonEmptyString(data.senderName, 1, 120)
+        && data.senderRole in ['client', 'operations', 'advocate']
+        && isNonEmptyString(data.body, 1, 1500)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidConsultation(data) {
+      return data.keys().hasAll([
+          'caseRef', 'userId', 'advocateId', 'advocateName', 'legalProblem', 'city',
+          'practiceArea', 'preferredLanguage', 'consultationMode', 'slotDate', 'slotTime',
+          'feeAmount', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'caseRef', 'userId', 'advocateId', 'advocateName', 'legalProblem', 'city',
+          'practiceArea', 'preferredLanguage', 'consultationMode', 'slotDate', 'slotTime',
+          'feeAmount', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.caseRef)
+        && isNonEmptyString(data.caseRef, 6, 48)
+        && isValidId(data.userId)
+        && isValidId(data.advocateId)
+        && isNonEmptyString(data.advocateName, 2, 120)
+        && isNonEmptyString(data.legalProblem, 3, 240)
+        && isNonEmptyString(data.city, 2, 80)
+        && isNonEmptyString(data.practiceArea, 2, 80)
+        && isNonEmptyString(data.preferredLanguage, 2, 40)
+        && data.consultationMode in ['Phone Consultation', 'Video Consultation', 'Office Visit', 'In-person Meeting']
+        && isNonEmptyString(data.slotDate, 4, 32)
+        && isNonEmptyString(data.slotTime, 3, 32)
+        && (data.feeAmount is int || data.feeAmount is float)
+        && data.feeAmount >= 0 && data.feeAmount <= 100000
+        && data.status in ['CONFIRMED', 'RESCHEDULED', 'COMPLETED', 'CANCELLED']
+        && (!data.keys().hasAny(['notes']) || isOptionalString(data.notes, 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocumentRequest(data) {
+      return data.keys().hasAll([
+          'caseRef', 'userId', 'documentType', 'title', 'partyDetails', 'summary',
+          'supportingFileNames', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'caseRef', 'userId', 'documentType', 'title', 'partyDetails', 'summary',
+          'supportingFileNames', 'status', 'assignedAdvocateId', 'assignedAdvocateName',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.caseRef)
+        && isNonEmptyString(data.caseRef, 6, 48)
+        && isValidId(data.userId)
+        && isNonEmptyString(data.documentType, 2, 100)
+        && isNonEmptyString(data.title, 3, 160)
+        && isNonEmptyString(data.partyDetails, 3, 600)
+        && isNonEmptyString(data.summary, 10, 2000)
+        && data.supportingFileNames is list
+        && data.supportingFileNames.size() <= 10
+        && (data.supportingFileNames.size() == 0 || (data.supportingFileNames[0] is string && data.supportingFileNames[0].size() <= 160))
+        && data.status in ['SUBMITTED', 'UNDER REVIEW', 'CLARIFICATION NEEDED', 'DRAFT IN PROGRESS', 'ADVOCATE APPROVED', 'DELIVERED']
+        && (!data.keys().hasAny(['assignedAdvocateId']) || isOptionalString(data.assignedAdvocateId, 64))
+        && (!data.keys().hasAny(['assignedAdvocateName']) || isOptionalString(data.assignedAdvocateName, 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAiEnquiry(data) {
+      return data.keys().hasAll(['caseEnquiryId', 'userId', 'userQuery', 'legalCategory', 'urgency', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['caseEnquiryId', 'userId', 'userQuery', 'legalCategory', 'urgency', 'summary', 'createdAt'])
+        && isValidId(data.caseEnquiryId)
+        && isNonEmptyString(data.caseEnquiryId, 6, 48)
+        && isValidId(data.userId)
+        && isNonEmptyString(data.userQuery, 3, 1500)
+        && isNonEmptyString(data.legalCategory, 2, 120)
+        && data.urgency in ['CRITICAL_EMERGENCY', 'HIGH_PRIORITY', 'STANDARD', 'INFORMATIONAL']
+        && isNonEmptyString(data.summary, 5, 2500)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAdvocateStatus(data) {
+      return data.keys().hasAll(['advocateId', 'availableNow', 'locationConsent', 'updatedAt'])
+        && data.keys().hasOnly(['advocateId', 'availableNow', 'locationConsent', 'serviceAreaNote', 'updatedAt'])
+        && isValidId(data.advocateId)
+        && data.availableNow is bool
+        && data.locationConsent is bool
+        && (!data.keys().hasAny(['serviceAreaNote']) || isOptionalString(data.serviceAreaNote, 160))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdvocateEnrolment(data) {
+      return data.keys().hasAll([
+          'enrolmentRef', 'userId', 'fullName', 'email', 'mobile', 'barCouncilId',
+          'stateBarCouncil', 'enrolmentYear', 'practiceAreas', 'languages',
+          'courtsOfPractice', 'state', 'district', 'city', 'officeAddress',
+          'consultationModes', 'consultationFeeInr', 'availableForEmergency24x7',
+          'locationConsent', 'supportingDocuments', 'barRulesAccepted', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'enrolmentRef', 'userId', 'fullName', 'email', 'mobile', 'barCouncilId',
+          'stateBarCouncil', 'enrolmentYear', 'practiceAreas', 'languages',
+          'courtsOfPractice', 'policeStationAreas', 'state', 'district', 'city',
+          'officeAddress', 'consultationModes', 'consultationFeeInr',
+          'availableForEmergency24x7', 'locationConsent', 'supportingDocuments',
+          'barRulesAccepted', 'status', 'verificationNotes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.enrolmentRef)
+        && isNonEmptyString(data.enrolmentRef, 6, 48)
+        && isValidId(data.userId)
+        && isNonEmptyString(data.fullName, 2, 120)
+        && isNonEmptyString(data.email, 3, 160)
+        && isNonEmptyString(data.mobile, 10, 20)
+        && isNonEmptyString(data.barCouncilId, 3, 64)
+        && isNonEmptyString(data.stateBarCouncil, 3, 120)
+        && data.enrolmentYear is int
+        && data.enrolmentYear >= 1950 && data.enrolmentYear <= 2030
+        && data.practiceAreas is list
+        && data.practiceAreas.size() >= 1 && data.practiceAreas.size() <= 10
+        && data.practiceAreas[0] is string && data.practiceAreas[0].size() <= 80
+        && data.languages is list
+        && data.languages.size() >= 1 && data.languages.size() <= 8
+        && data.languages[0] is string && data.languages[0].size() <= 40
+        && isNonEmptyString(data.courtsOfPractice, 2, 400)
+        && (!data.keys().hasAny(['policeStationAreas']) || isOptionalString(data.policeStationAreas, 400))
+        && isNonEmptyString(data.state, 2, 80)
+        && isNonEmptyString(data.district, 2, 80)
+        && isNonEmptyString(data.city, 2, 80)
+        && isNonEmptyString(data.officeAddress, 5, 240)
+        && data.consultationModes is list
+        && data.consultationModes.size() >= 1 && data.consultationModes.size() <= 4
+        && data.consultationModes[0] is string && data.consultationModes[0].size() <= 40
+        && (data.consultationFeeInr is int || data.consultationFeeInr is float)
+        && data.consultationFeeInr >= 0 && data.consultationFeeInr <= 100000
+        && data.availableForEmergency24x7 is bool
+        && data.locationConsent is bool
+        && data.supportingDocuments is list
+        && data.supportingDocuments.size() <= 10
+        && (data.supportingDocuments.size() == 0 || (data.supportingDocuments[0] is string && data.supportingDocuments[0].size() <= 160))
+        && data.barRulesAccepted is bool
+        && data.status in ['PENDING VERIFICATION', 'BAR COUNCIL VERIFYING', 'APPROVED & ACTIVE', 'CLARIFICATION REQUIRED', 'DECLINED']
+        && (!data.keys().hasAny(['verificationNotes']) || isOptionalString(data.verificationNotes, 600))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAutomationRule(data) {
+      return data.keys().hasAll([
+          'ruleId', 'name', 'triggerEvent', 'actionSummary', 'enabled',
+          'priorityOrder', 'executionCount', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ruleId', 'name', 'triggerEvent', 'actionSummary', 'enabled',
+          'priorityOrder', 'executionCount', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ruleId)
+        && isNonEmptyString(data.ruleId, 2, 64)
+        && isNonEmptyString(data.name, 3, 140)
+        && data.triggerEvent in [
+          'EMERGENCY_CASE_CREATED',
+          'ARREST_DETENTION_SLA',
+          'ADVOCATE_ENROLMENT_APPROVED',
+          'DOCUMENT_REQUEST_SUBMITTED',
+          'WEBHOOK_STATUS_DISPATCH'
+        ]
+        && isNonEmptyString(data.actionSummary, 5, 320)
+        && data.enabled is bool
+        && data.priorityOrder is int && data.priorityOrder >= 1 && data.priorityOrder <= 100
+        && data.executionCount is int && data.executionCount >= 0
+        && isValidId(data.updatedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAutomationLog(data) {
+      return data.keys().hasAll([
+          'logId', 'ruleName', 'triggerEvent', 'targetCollection',
+          'targetDocId', 'status', 'summary', 'triggeredByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'logId', 'ruleName', 'triggerEvent', 'targetCollection',
+          'targetDocId', 'status', 'summary', 'triggeredByUid', 'createdAt'
+        ])
+        && isValidId(data.logId)
+        && isNonEmptyString(data.logId, 4, 64)
+        && isNonEmptyString(data.ruleName, 2, 140)
+        && isNonEmptyString(data.triggerEvent, 2, 80)
+        && isNonEmptyString(data.targetCollection, 2, 64)
+        && isNonEmptyString(data.targetDocId, 1, 128)
+        && data.status in ['EXECUTED', 'SKIPPED', 'FAILED']
+        && isNonEmptyString(data.summary, 3, 600)
+        && isValidId(data.triggeredByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWebhookEndpoint(data) {
+      return data.keys().hasAll([
+          'webhookId', 'name', 'targetUrl', 'events', 'enabled',
+          'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'webhookId', 'name', 'targetUrl', 'events', 'enabled',
+          'lastStatus', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.webhookId)
+        && isNonEmptyString(data.webhookId, 3, 64)
+        && isNonEmptyString(data.name, 2, 120)
+        && isNonEmptyString(data.targetUrl, 10, 320)
+        && data.targetUrl.matches('^https://.*')
+        && data.events is list
+        && data.events.size() >= 1 && data.events.size() <= 10
+        && data.events[0] is string && data.events[0].size() <= 80
+        && data.enabled is bool
+        && (!data.keys().hasAny(['lastStatus']) || isOptionalString(data.lastStatus, 80))
+        && isValidId(data.updatedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEventSession(data) {
+      return data.keys().hasAll([
+          'sessionId', 'title', 'category', 'description', 'hostName',
+          'city', 'mode', 'scheduledDate', 'scheduledTime',
+          'durationMinutes', 'capacity', 'status', 'createdBy',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sessionId', 'title', 'category', 'description', 'hostName',
+          'city', 'mode', 'scheduledDate', 'scheduledTime',
+          'durationMinutes', 'capacity', 'status', 'createdBy',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.sessionId)
+        && isNonEmptyString(data.sessionId, 3, 64)
+        && isNonEmptyString(data.title, 3, 160)
+        && data.category in [
+          'Portal Onboarding Orientation',
+          'Criminal & Bail Briefing',
+          'Legal Awareness Clinic',
+          'Advocate Panel Orientation',
+          'Documentation & Property Workshop'
+        ]
+        && isNonEmptyString(data.description, 10, 2000)
+        && isNonEmptyString(data.hostName, 2, 120)
+        && isNonEmptyString(data.city, 2, 80)
+        && data.mode in ['Online Live Session', 'Hybrid Legal Clinic', 'In-Person Legal Camp']
+        && isNonEmptyString(data.scheduledDate, 2, 40)
+        && isNonEmptyString(data.scheduledTime, 2, 32)
+        && data.durationMinutes is int && data.durationMinutes >= 5 && data.durationMinutes <= 480
+        && data.capacity is int && data.capacity >= 1 && data.capacity <= 5000
+        && data.status in ['UPCOMING', 'LIVE NOW', 'COMPLETED', 'CANCELLED']
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSessionRegistration(data) {
+      return data.keys().hasAll([
+          'registrationRef', 'sessionId', 'sessionTitle', 'userId',
+          'attendeeName', 'attendeeEmail', 'attendeeRole',
+          'attendanceMode', 'portalIntent', 'checkInStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'registrationRef', 'sessionId', 'sessionTitle', 'userId',
+          'attendeeName', 'attendeeEmail', 'attendeeRole',
+          'attendanceMode', 'portalIntent', 'checkInStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.registrationRef)
+        && isNonEmptyString(data.registrationRef, 6, 48)
+        && isValidId(data.sessionId)
+        && isNonEmptyString(data.sessionId, 3, 64)
+        && isNonEmptyString(data.sessionTitle, 3, 160)
+        && isValidId(data.userId)
+        && isNonEmptyString(data.attendeeName, 2, 120)
+        && isNonEmptyString(data.attendeeEmail, 3, 160)
+        && data.attendeeRole in ['client', 'advocate', 'coordinator', 'admin']
+        && data.attendanceMode in ['Online', 'In-Person']
+        && data.portalIntent in ['Client Portal', 'Advocate Workspace', 'Operations Control Room']
+        && data.checkInStatus in ['REGISTERED', 'CHECKED_IN', 'ATTENDED', 'SKIPPED']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAcademySession(data) {
+      return data.keys().hasAll([
+          'sessionId', 'title', 'facultyName', 'facultyTitle', 'facultyTier',
+          'practiceFocus', 'format', 'cityVenue', 'scheduledDate', 'scheduledTime',
+          'durationMinutes', 'seatCapacity', 'curriculumNotes', 'status',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sessionId', 'title', 'facultyName', 'facultyTitle', 'facultyTier',
+          'practiceFocus', 'format', 'cityVenue', 'scheduledDate', 'scheduledTime',
+          'durationMinutes', 'seatCapacity', 'curriculumNotes', 'status',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.sessionId)
+        && isNonEmptyString(data.sessionId, 3, 64)
+        && isNonEmptyString(data.title, 3, 160)
+        && isNonEmptyString(data.facultyName, 2, 120)
+        && isNonEmptyString(data.facultyTitle, 3, 160)
+        && data.facultyTier in [
+          'Ex-Judicial Officer',
+          'Supreme Court Senior Advocate',
+          'High Court Senior Advocate'
+        ]
+        && isNonEmptyString(data.practiceFocus, 2, 80)
+        && data.format in ['Online Live', 'Offline Classroom', 'Hybrid (Online + Offline)']
+        && isNonEmptyString(data.cityVenue, 2, 160)
+        && isNonEmptyString(data.scheduledDate, 2, 40)
+        && isNonEmptyString(data.scheduledTime, 2, 32)
+        && data.durationMinutes is int && data.durationMinutes >= 15 && data.durationMinutes <= 480
+        && data.seatCapacity is int && data.seatCapacity >= 5 && data.seatCapacity <= 500
+        && isNonEmptyString(data.curriculumNotes, 10, 2000)
+        && data.status in ['OPEN', 'LIVE NOW', 'FULL', 'COMPLETED', 'CANCELLED']
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAcademyEnrollment(data) {
+      return data.keys().hasAll([
+          'enrollmentRef', 'sessionId', 'sessionTitle', 'userId', 'advocateName',
+          'advocateEmail', 'barCouncilId', 'stateBarCouncil', 'practiceCity',
+          'attendanceMode', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'enrollmentRef', 'sessionId', 'sessionTitle', 'userId', 'advocateName',
+          'advocateEmail', 'barCouncilId', 'stateBarCouncil', 'practiceCity',
+          'attendanceMode', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.enrollmentRef)
+        && isNonEmptyString(data.enrollmentRef, 6, 48)
+        && isValidId(data.sessionId)
+        && isNonEmptyString(data.sessionId, 3, 64)
+        && isNonEmptyString(data.sessionTitle, 3, 160)
+        && isValidId(data.userId)
+        && isNonEmptyString(data.advocateName, 2, 120)
+        && isNonEmptyString(data.advocateEmail, 3, 160)
+        && isNonEmptyString(data.barCouncilId, 3, 64)
+        && isNonEmptyString(data.stateBarCouncil, 3, 120)
+        && isNonEmptyString(data.practiceCity, 2, 80)
+        && data.attendanceMode in ['Online Live', 'Offline Classroom']
+        && data.status in ['ENROLLED', 'CONFIRMED', 'ATTENDED', 'CANCELLED']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && existing().uid is string;
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidRoleGrant(incoming())
+        && incoming().uid == userId
+        && incoming().assignedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /coordinators/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && existing().uid is string;
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidRoleGrant(incoming())
+        && incoming().uid == userId
+        && incoming().assignedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /verifiedAdvocates/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isCoordinator());
+      allow list: if isCoordinator() && existing().uid is string;
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidVerifiedAdvocateGrant(incoming())
+        && incoming().uid == userId
+        && incoming().verifiedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId)
+        && isAdmin()
+        && isValidVerifiedAdvocateGrant(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && existing().uid is string;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().role == 'client'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && (!('linkedAdvocateId' in incoming()) || (('linkedAdvocateId' in existing()) && incoming().linkedAdvocateId == existing().linkedAdvocateId))
+            && (!('barCouncilId' in incoming()) || (('barCouncilId' in existing()) && incoming().barCouncilId == existing().barCouncilId))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'city', 'state', 'preferredLanguage', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /emergencyCases/{caseId} {
+      allow get: if isValidId(caseId) && (
+        isOwner(existing().userId) ||
+        isCoordinator() ||
+        isAssignedAdvocate(existing())
+      );
+      allow list: if isVerified() && (
+        existing().userId == request.auth.uid ||
+        isCoordinator() ||
+        isAssignedAdvocate(existing())
+      );
+      allow create: if isValidId(caseId)
+        && isVerified()
+        && isValidEmergencyCase(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'REQUEST RECEIVED'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(caseId)
+        && isVerified()
+        && isValidEmergencyCase(incoming())
+        && incoming().userId == existing().userId
+        && incoming().caseRef == existing().caseRef
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && ((existing().status != 'CONSULTATION COMPLETED' && existing().status != 'CASE REFERRED') || isAdmin())
+        && (
+          (isCoordinator() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'assignedAdvocateId', 'assignedAdvocateName', 'estimatedResponseWindow', 'callbackRequested', 'updatedAt'
+          ])) ||
+          (isAssignedAdvocate(existing())
+            && incoming().assignedAdvocateId == existing().assignedAdvocateId
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'estimatedResponseWindow', 'callbackRequested', 'updatedAt'
+            ])) ||
+          (isOwner(existing().userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'callbackRequested', 'description', 'locationConsent', 'locationSummary', 'updatedAt'
+          ]))
+        );
+      allow delete: if false;
+
+      match /activityLogs/{logId} {
+        function parentEmergency() {
+          return get(/databases/$(database)/documents/emergencyCases/$(caseId));
+        }
+
+        allow get: if isValidId(caseId) && isValidId(logId) && isVerified()
+          && (
+            parentEmergency().data.userId == request.auth.uid ||
+            isCoordinator() ||
+            isAssignedAdvocate(parentEmergency().data)
+          );
+        allow list: if isValidId(caseId) && isVerified()
+          && (
+            parentEmergency().data.userId == request.auth.uid ||
+            isCoordinator() ||
+            isAssignedAdvocate(parentEmergency().data)
+          )
+          && existing().authorId is string;
+        allow create: if isValidId(caseId) && isValidId(logId) && isVerified()
+          && isValidEmergencyActivityLog(incoming())
+          && incoming().authorId == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/emergencyCases/$(caseId))
+          && (
+            (isCoordinator() && incoming().actorRole == 'operations') ||
+            (isAssignedAdvocate(parentEmergency().data) && incoming().actorRole == 'advocate') ||
+            (parentEmergency().data.userId == request.auth.uid && incoming().actorRole == 'client')
+          );
+        allow update, delete: if false;
+      }
+
+      match /messages/{messageId} {
+        function parentEmergencyForMsg() {
+          return get(/databases/$(database)/documents/emergencyCases/$(caseId));
+        }
+
+        allow get: if isValidId(caseId) && isValidId(messageId) && isVerified()
+          && (
+            parentEmergencyForMsg().data.userId == request.auth.uid ||
+            isCoordinator() ||
+            isAssignedAdvocate(parentEmergencyForMsg().data)
+          );
+        allow list: if isValidId(caseId) && isVerified()
+          && (
+            parentEmergencyForMsg().data.userId == request.auth.uid ||
+            isCoordinator() ||
+            isAssignedAdvocate(parentEmergencyForMsg().data)
+          )
+          && existing().senderId is string;
+        allow create: if isValidId(caseId) && isValidId(messageId) && isVerified()
+          && isValidCaseMessage(incoming())
+          && incoming().senderId == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/emergencyCases/$(caseId))
+          && (
+            (isCoordinator() && incoming().senderRole == 'operations') ||
+            (isAssignedAdvocate(parentEmergencyForMsg().data) && incoming().senderRole == 'advocate') ||
+            (parentEmergencyForMsg().data.userId == request.auth.uid && incoming().senderRole == 'client')
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    match /consultations/{consultationId} {
+      allow get: if isValidId(consultationId) && (
+        isOwner(existing().userId) ||
+        isCoordinator() ||
+        (isAdvocate() && existing().advocateId == advocateProfileId())
+      );
+      allow list: if isVerified() && (
+        existing().userId == request.auth.uid ||
+        isCoordinator() ||
+        (isAdvocate() && existing().advocateId == advocateProfileId())
+      );
+      allow create: if isValidId(consultationId)
+        && isVerified()
+        && isValidConsultation(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'CONFIRMED'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(consultationId)
+        && isVerified()
+        && isValidConsultation(incoming())
+        && incoming().userId == existing().userId
+        && incoming().caseRef == existing().caseRef
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && ((existing().status != 'COMPLETED' && existing().status != 'CANCELLED') || isAdmin())
+        && (
+          isAdmin() ||
+          (isCoordinator() && incoming().diff(existing()).affectedKeys().hasOnly(['slotDate', 'slotTime', 'consultationMode', 'status', 'notes', 'updatedAt'])) ||
+          (isAdvocate()
+            && existing().advocateId == advocateProfileId()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['slotDate', 'slotTime', 'status', 'notes', 'updatedAt'])) ||
+          (isOwner(existing().userId)
+            && incoming().status in ['RESCHEDULED', 'CANCELLED']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['slotDate', 'slotTime', 'consultationMode', 'status', 'notes', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /documentRequests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isOwner(existing().userId) ||
+        isCoordinator() ||
+        isAssignedAdvocate(existing())
+      );
+      allow list: if isVerified() && (
+        existing().userId == request.auth.uid ||
+        isCoordinator() ||
+        isAssignedAdvocate(existing())
+      );
+      allow create: if isValidId(requestId)
+        && isVerified()
+        && isValidDocumentRequest(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'SUBMITTED'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId)
+        && isVerified()
+        && isValidDocumentRequest(incoming())
+        && incoming().userId == existing().userId
+        && incoming().caseRef == existing().caseRef
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && ((existing().status != 'DELIVERED') || isAdmin())
+        && (
+          isAdmin() ||
+          (isCoordinator() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'assignedAdvocateId', 'assignedAdvocateName', 'updatedAt'
+          ])) ||
+          (isAssignedAdvocate(existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          (isOwner(existing().userId)
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['summary', 'supportingFileNames', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /aiEnquiries/{enquiryId} {
+      allow get: if isValidId(enquiryId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isVerified() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(enquiryId)
+        && isVerified()
+        && isValidAiEnquiry(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /advocateStatuses/{advocateId} {
+      allow get: if isValidId(advocateId) && isVerified();
+      allow list: if isVerified() && (existing().availableNow == true || isCoordinator() || isAdvocate());
+      allow create, update: if isValidId(advocateId)
+        && (isCoordinator() || (isAdvocate() && advocateProfileId() == advocateId))
+        && isValidAdvocateStatus(incoming())
+        && incoming().advocateId == advocateId
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /advocateEnrolments/{enrolmentId} {
+      allow get: if isValidId(enrolmentId) && (isOwner(existing().userId) || isCoordinator());
+      allow list: if isVerified() && (existing().userId == request.auth.uid || isCoordinator());
+      allow create: if isValidId(enrolmentId)
+        && isVerified()
+        && isValidAdvocateEnrolment(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().barRulesAccepted == true
+        && incoming().status == 'PENDING VERIFICATION'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(enrolmentId)
+        && isVerified()
+        && isValidAdvocateEnrolment(incoming())
+        && incoming().userId == existing().userId
+        && incoming().enrolmentRef == existing().enrolmentRef
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && ((existing().status != 'APPROVED & ACTIVE' && existing().status != 'DECLINED') || isAdmin())
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'verificationNotes', 'updatedAt'])) ||
+          (isOwner(existing().userId)
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'mobile', 'courtsOfPractice', 'policeStationAreas', 'officeAddress',
+              'consultationModes', 'consultationFeeInr', 'availableForEmergency24x7',
+              'locationConsent', 'supportingDocuments', 'updatedAt'
+            ]))
+        );
+      allow delete: if false;
+    }
+
+    match /automationRules/{ruleId} {
+      allow get: if isValidId(ruleId) && isCoordinator();
+      allow list: if isCoordinator() && existing().ruleId is string;
+      allow create: if isValidId(ruleId)
+        && isAdmin()
+        && isValidAutomationRule(incoming())
+        && incoming().ruleId == ruleId
+        && incoming().updatedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(ruleId)
+        && isAdmin()
+        && isValidAutomationRule(incoming())
+        && incoming().ruleId == existing().ruleId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'triggerEvent', 'actionSummary', 'enabled', 'priorityOrder',
+          'executionCount', 'updatedBy', 'updatedAt'
+        ]);
+      allow delete: if isValidId(ruleId) && isAdmin();
+    }
+
+    match /automationLogs/{logId} {
+      allow get: if isValidId(logId) && (isCoordinator() || isOwner(existing().triggeredByUid));
+      allow list: if isVerified() && (isCoordinator() || existing().triggeredByUid == request.auth.uid);
+      allow create: if isValidId(logId)
+        && isVerified()
+        && isValidAutomationLog(incoming())
+        && incoming().logId == logId
+        && incoming().triggeredByUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /apiWebhooks/{webhookId} {
+      allow get: if isValidId(webhookId) && isAdmin();
+      allow list: if isAdmin() && existing().webhookId is string;
+      allow create: if isValidId(webhookId)
+        && isAdmin()
+        && isValidWebhookEndpoint(incoming())
+        && incoming().webhookId == webhookId
+        && incoming().updatedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(webhookId)
+        && isAdmin()
+        && isValidWebhookEndpoint(incoming())
+        && incoming().webhookId == existing().webhookId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'targetUrl', 'events', 'enabled', 'lastStatus', 'updatedBy', 'updatedAt'
+        ]);
+      allow delete: if isValidId(webhookId) && isAdmin();
+    }
+
+    match /eventSessions/{sessionId} {
+      allow get: if isValidId(sessionId);
+      allow list: if true;
+      allow create: if isValidId(sessionId)
+        && isCoordinator()
+        && isValidEventSession(incoming())
+        && incoming().sessionId == sessionId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sessionId)
+        && isCoordinator()
+        && isValidEventSession(incoming())
+        && incoming().sessionId == existing().sessionId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'category', 'description', 'hostName', 'city', 'mode',
+          'scheduledDate', 'scheduledTime', 'durationMinutes', 'capacity',
+          'status', 'updatedAt'
+        ]);
+      allow delete: if isValidId(sessionId) && isAdmin();
+    }
+
+    match /sessionRegistrations/{registrationId} {
+      allow get: if isValidId(registrationId) && (isOwner(existing().userId) || isCoordinator());
+      allow list: if isVerified() && (existing().userId == request.auth.uid || isCoordinator());
+      allow create: if isValidId(registrationId)
+        && isVerified()
+        && isValidSessionRegistration(incoming())
+        && incoming().registrationRef == registrationId
+        && incoming().userId == request.auth.uid
+        && incoming().checkInStatus in ['REGISTERED', 'CHECKED_IN', 'SKIPPED']
+        && (
+          incoming().sessionId in [
+            'ses_citizen_onboarding',
+            'ses_police_rights_bnss',
+            'ses_advocate_orientation',
+            'ses_property_rera_clinic'
+          ] ||
+          exists(/databases/$(database)/documents/eventSessions/$(incoming().sessionId))
+        )
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(registrationId)
+        && isVerified()
+        && isValidSessionRegistration(incoming())
+        && incoming().registrationRef == existing().registrationRef
+        && incoming().sessionId == existing().sessionId
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isCoordinator() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'checkInStatus', 'attendanceMode', 'portalIntent', 'updatedAt'
+          ])) ||
+          (isOwner(existing().userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'checkInStatus', 'attendanceMode', 'portalIntent', 'updatedAt'
+          ]))
+        );
+      allow delete: if false;
+    }
+
+    match /academySessions/{sessionId} {
+      allow get: if isValidId(sessionId);
+      allow list: if true;
+      allow create: if isValidId(sessionId)
+        && isCoordinator()
+        && isValidAcademySession(incoming())
+        && incoming().sessionId == sessionId
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sessionId)
+        && isCoordinator()
+        && isValidAcademySession(incoming())
+        && incoming().sessionId == existing().sessionId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'facultyName', 'facultyTitle', 'facultyTier', 'practiceFocus',
+          'format', 'cityVenue', 'scheduledDate', 'scheduledTime', 'durationMinutes',
+          'seatCapacity', 'curriculumNotes', 'status', 'updatedAt'
+        ]);
+      allow delete: if isValidId(sessionId) && isAdmin();
+    }
+
+    match /academyEnrollments/{enrollmentId} {
+      allow get: if isValidId(enrollmentId) && (
+        (isOwner(existing().userId) && (isAdvocate() || isCoordinator())) ||
+        isCoordinator()
+      );
+      allow list: if isVerified() && (
+        (existing().userId == request.auth.uid && (isAdvocate() || isCoordinator())) ||
+        isCoordinator()
+      );
+      allow create: if isValidId(enrollmentId)
+        && (isAdvocate() || isCoordinator())
+        && isValidAcademyEnrollment(incoming())
+        && incoming().enrollmentRef == enrollmentId
+        && incoming().userId == request.auth.uid
+        && incoming().status in ['ENROLLED', 'CONFIRMED']
+        && (
+          incoming().sessionId in [
+            'acad_sc_slp_drafting',
+            'acad_ex_judge_trial_cross',
+            'acad_hc_bail_bnss',
+            'acad_ex_judge_judgment_writing',
+            'acad_hc_commercial_arbitration'
+          ] ||
+          exists(/databases/$(database)/documents/academySessions/$(incoming().sessionId))
+        )
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(enrollmentId)
+        && (isAdvocate() || isCoordinator())
+        && isValidAcademyEnrollment(incoming())
+        && incoming().enrollmentRef == existing().enrollmentRef
+        && incoming().sessionId == existing().sessionId
+        && incoming().userId == existing().userId
+        && incoming().barCouncilId == existing().barCouncilId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isCoordinator() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'attendanceMode', 'updatedAt'
+          ])) ||
+          (isOwner(existing().userId)
+            && incoming().status in ['ENROLLED', 'ATTENDED', 'CANCELLED']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'attendanceMode', 'updatedAt'
+            ]))
+        );
+      allow delete: if false;
+    }
+  }
+}

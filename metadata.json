@@ -1,0 +1,6 @@
+{
+  "name": "LEGAL SHIELD",
+  "description": "India's 24x7 Digital Legal Assistance & Advocate Network Platform. Your Legal Shield in Every Situation.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
