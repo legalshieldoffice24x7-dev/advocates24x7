@@ -1,47 +1,43 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 import { NextRequest } from 'next/server';
-import firebaseConfig from '@/firebase-applet-config.json';
+import {
+  ADMIN_OPERATIONS_EMAIL,
+  getStore,
+  persistStore,
+  StoredUser,
+} from '@/lib/app-store';
+import { UserRole } from '@/lib/validation';
 
-const FIREBASE_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
-
-interface CertCache {
-  certs: Record<string, string>;
-  expiresAt: number;
+declare global {
+  var __legalShieldSessionSecret: string | undefined;
 }
 
-let certCache: CertCache | null = null;
+function getSessionSecret(): string {
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (envSecret && envSecret.length >= 16) {
+    return envSecret;
+  }
+  if (!globalThis.__legalShieldSessionSecret) {
+    globalThis.__legalShieldSessionSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return globalThis.__legalShieldSessionSecret;
+}
 
-export interface VerifiedFirebaseUser {
+export interface VerifiedSessionUser {
   uid: string;
   email: string;
   emailVerified: boolean;
   name: string;
+  role: UserRole;
+  linkedAdvocateId: string;
+  barCouncilId: string;
   idToken: string;
 }
 
-async function getFirebasePublicCerts(): Promise<Record<string, string>> {
-  const now = Date.now();
-  if (certCache && now < certCache.expiresAt) {
-    return certCache.certs;
-  }
-
-  const res = await fetch(FIREBASE_CERTS_URL, { cache: 'no-store' });
-  if (!res.ok) {
-    throw new Error('Unable to fetch Firebase verification certificates.');
-  }
-
-  const cacheControl = res.headers.get('cache-control') || '';
-  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
-  const maxAgeMs = maxAgeMatch ? Number.parseInt(maxAgeMatch[1], 10) * 1000 : 3600_000;
-
-  const certs = (await res.json()) as Record<string, string>;
-  certCache = {
-    certs,
-    expiresAt: now + maxAgeMs,
-  };
-  return certs;
+function base64UrlEncode(input: Buffer | string): string {
+  const buf = typeof input === 'string' ? Buffer.from(input, 'utf8') : input;
+  return buf.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
 
 function base64UrlDecode(segment: string): Buffer {
@@ -50,9 +46,122 @@ function base64UrlDecode(segment: string): Buffer {
   return Buffer.from(padded + '='.repeat(padLength), 'base64');
 }
 
-export async function verifyFirebaseBearerToken(
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+export function isAdminPasscodeConfigured(): boolean {
+  const envPass = process.env.OPERATIONS_ADMIN_PASSCODE?.trim();
+  if (envPass) return true;
+  const store = getStore();
+  return Boolean(store.adminPasswordHash);
+}
+
+export function verifyAdminPasscode(passcode: string): boolean {
+  const envPass = process.env.OPERATIONS_ADMIN_PASSCODE?.trim();
+  if (envPass) {
+    const a = Buffer.from(passcode, 'utf8');
+    const b = Buffer.from(envPass, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+  const store = getStore();
+  if (!store.adminPasswordHash) return false;
+  return verifyPassword(passcode, store.adminPasswordHash);
+}
+
+export function setInitialAdminPasscode(passcode: string): StoredUser {
+  const store = getStore();
+  store.adminPasswordHash = hashPassword(passcode);
+
+  const adminUid = 'usr_ops_admin';
+  const now = new Date().toISOString();
+  const existing = store.users[adminUid];
+  const adminUser: StoredUser = existing
+    ? {
+        ...existing,
+        email: ADMIN_OPERATIONS_EMAIL,
+        role: 'admin',
+        updatedAt: now,
+      }
+    : {
+        uid: adminUid,
+        displayName: 'Operations Administrator',
+        email: ADMIN_OPERATIONS_EMAIL,
+        passwordHash: '',
+        preferredLanguage: 'English',
+        role: 'admin',
+        linkedAdvocateId: '',
+        barCouncilId: '',
+        createdAt: now,
+        updatedAt: now,
+      };
+  store.users[adminUid] = adminUser;
+  persistStore();
+  return adminUser;
+}
+
+export function ensureAdminUserRecord(): StoredUser {
+  const store = getStore();
+  const adminUid = 'usr_ops_admin';
+  const now = new Date().toISOString();
+  if (!store.users[adminUid]) {
+    store.users[adminUid] = {
+      uid: adminUid,
+      displayName: 'Operations Administrator',
+      email: ADMIN_OPERATIONS_EMAIL,
+      passwordHash: '',
+      preferredLanguage: 'English',
+      role: 'admin',
+      linkedAdvocateId: '',
+      barCouncilId: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+    persistStore();
+  }
+  return store.users[adminUid];
+}
+
+export function issueSessionToken(user: StoredUser): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = base64UrlEncode(
+    JSON.stringify({
+      sub: user.uid,
+      email: user.email,
+      name: user.displayName,
+      role: user.role,
+      iat: nowSec,
+      exp: nowSec + 7 * 24 * 3600,
+    })
+  );
+  const signature = base64UrlEncode(
+    crypto.createHmac('sha256', getSessionSecret()).update(`${header}.${payload}`).digest()
+  );
+  return `${header}.${payload}.${signature}`;
+}
+
+export async function verifySessionBearerToken(
   req: NextRequest
-): Promise<VerifiedFirebaseUser | null> {
+): Promise<VerifiedSessionUser | null> {
   const authHeader = req.headers.get('authorization') || '';
   if (!authHeader.startsWith('Bearer ')) {
     return null;
@@ -68,284 +177,55 @@ export async function verifyFirebaseBearerToken(
     const [headerB64, payloadB64, sigB64] = parts;
     const header = JSON.parse(base64UrlDecode(headerB64).toString('utf8')) as {
       alg?: string;
-      kid?: string;
     };
+    if (header.alg !== 'HS256') {
+      return null;
+    }
+
+    const expectedSig = base64UrlEncode(
+      crypto.createHmac('sha256', getSessionSecret()).update(`${headerB64}.${payloadB64}`).digest()
+    );
+    const sigA = Buffer.from(sigB64, 'utf8');
+    const sigB = Buffer.from(expectedSig, 'utf8');
+    if (sigA.length !== sigB.length || !crypto.timingSafeEqual(sigA, sigB)) {
+      return null;
+    }
+
     const payload = JSON.parse(base64UrlDecode(payloadB64).toString('utf8')) as {
-      iss?: string;
-      aud?: string;
       sub?: string;
       email?: string;
-      email_verified?: boolean;
       name?: string;
+      role?: UserRole;
       exp?: number;
       iat?: number;
     };
 
-    if (header.alg !== 'RS256' || !header.kid) {
-      return null;
-    }
-
-    const certs = await getFirebasePublicCerts();
-    const cert = certs[header.kid];
-    if (!cert) {
-      return null;
-    }
-
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(`${headerB64}.${payloadB64}`);
-    verifier.end();
-
-    const signatureValid = verifier.verify(cert, base64UrlDecode(sigB64));
-    if (!signatureValid) {
-      return null;
-    }
-
     const nowSec = Math.floor(Date.now() / 1000);
-    const projectId = firebaseConfig.projectId;
-    if (
-      payload.aud !== projectId ||
-      payload.iss !== `https://securetoken.google.com/${projectId}` ||
-      !payload.sub ||
-      !payload.exp ||
-      payload.exp <= nowSec ||
-      (payload.iat && payload.iat > nowSec + 300)
-    ) {
+    if (!payload.sub || !payload.exp || payload.exp <= nowSec) {
       return null;
     }
+
+    const store = getStore();
+    const record = store.users[payload.sub];
+    const resolvedRole: UserRole =
+      record?.role ||
+      (payload.email?.toLowerCase() === ADMIN_OPERATIONS_EMAIL.toLowerCase()
+        ? 'admin'
+        : 'client');
 
     return {
       uid: payload.sub,
-      email: payload.email || '',
-      emailVerified: Boolean(payload.email_verified),
-      name: payload.name || 'Legal Shield User',
+      email: record?.email || payload.email || '',
+      emailVerified: true,
+      name: record?.displayName || payload.name || 'Legal Shield User',
+      role: resolvedRole,
+      linkedAdvocateId: record?.linkedAdvocateId || '',
+      barCouncilId: record?.barCouncilId || '',
       idToken: token,
     };
   } catch {
     return null;
   }
-}
-
-export function getFirestoreRestBase(): string {
-  return `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
-}
-
-type FirestoreValue =
-  | { stringValue: string }
-  | { integerValue: string }
-  | { doubleValue: number }
-  | { booleanValue: boolean }
-  | { timestampValue: string }
-  | { arrayValue: { values?: FirestoreValue[] } }
-  | { mapValue: { fields?: Record<string, FirestoreValue> } }
-  | { nullValue: null };
-
-export function toFirestoreFields(
-  obj: Record<string, unknown>
-): Record<string, FirestoreValue> {
-  const fields: Record<string, FirestoreValue> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v === undefined) continue;
-    fields[k] = toFirestoreValue(v);
-  }
-  return fields;
-}
-
-function toFirestoreValue(val: unknown): FirestoreValue {
-  if (val === null || val === undefined) return { nullValue: null };
-  if (typeof val === 'string') return { stringValue: val };
-  if (typeof val === 'boolean') return { booleanValue: val };
-  if (typeof val === 'number') {
-    return Number.isInteger(val)
-      ? { integerValue: String(val) }
-      : { doubleValue: val };
-  }
-  if (val instanceof Date) {
-    return { timestampValue: val.toISOString() };
-  }
-  if (Array.isArray(val)) {
-    return { arrayValue: { values: val.map((item) => toFirestoreValue(item)) } };
-  }
-  if (typeof val === 'object') {
-    return {
-      mapValue: {
-        fields: toFirestoreFields(val as Record<string, unknown>),
-      },
-    };
-  }
-  return { stringValue: String(val) };
-}
-
-export function fromFirestoreDoc(docObj: {
-  name?: string;
-  fields?: Record<string, FirestoreValue>;
-}): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  if (docObj.name) {
-    out.id = docObj.name.split('/').pop();
-  }
-  if (!docObj.fields) return out;
-  for (const [k, v] of Object.entries(docObj.fields)) {
-    out[k] = fromFirestoreValue(v);
-  }
-  return out;
-}
-
-function fromFirestoreValue(val: FirestoreValue): unknown {
-  if ('stringValue' in val) return val.stringValue;
-  if ('integerValue' in val) return Number.parseInt(val.integerValue, 10);
-  if ('doubleValue' in val) return val.doubleValue;
-  if ('booleanValue' in val) return val.booleanValue;
-  if ('timestampValue' in val) return val.timestampValue;
-  if ('nullValue' in val) return null;
-  if ('arrayValue' in val) {
-    return (val.arrayValue.values || []).map((item) => fromFirestoreValue(item));
-  }
-  if ('mapValue' in val) {
-    const res: Record<string, unknown> = {};
-    for (const [mk, mv] of Object.entries(val.mapValue.fields || {})) {
-      res[mk] = fromFirestoreValue(mv);
-    }
-    return res;
-  }
-  return null;
-}
-
-export async function firestoreRestRunQuery(
-  idToken: string | null,
-  collectionId: string,
-  userIdFilter?: string,
-  rowLimit = 25,
-  skipOrderBy = false
-): Promise<{ ok: boolean; status: number; rows: Record<string, unknown>[]; error?: string }> {
-  const structuredQuery: Record<string, unknown> = {
-    from: [{ collectionId }],
-    limit: rowLimit,
-  };
-
-  if (!skipOrderBy) {
-    structuredQuery.orderBy = [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }];
-  }
-
-  if (userIdFilter) {
-    structuredQuery.where = {
-      fieldFilter: {
-        field: { fieldPath: 'userId' },
-        op: 'EQUAL',
-        value: { stringValue: userIdFilter },
-      },
-    };
-  }
-
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (idToken) {
-    headers.Authorization = `Bearer ${idToken}`;
-  }
-
-  const res = await fetch(`${getFirestoreRestBase()}:runQuery`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ structuredQuery }),
-    cache: 'no-store',
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    return { ok: false, status: res.status, rows: [], error: errText };
-  }
-
-  const json = (await res.json()) as {
-    document?: { name?: string; fields?: Record<string, FirestoreValue> };
-  }[];
-  const rows = json
-    .filter((entry) => Boolean(entry.document))
-    .map((entry) => fromFirestoreDoc(entry.document!));
-  return { ok: true, status: 200, rows };
-}
-
-export async function firestoreRestCommitCreateWithServerTime(
-  idToken: string,
-  documentPath: string,
-  fields: Record<string, unknown>,
-  timestampFields: string[]
-): Promise<{ ok: boolean; status: number; error?: string }> {
-  const docName = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/${documentPath}`;
-  const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents:commit`;
-
-  const fieldTransforms = timestampFields.map((fieldPath) => ({
-    fieldPath,
-    setToServerValue: 'REQUEST_TIME',
-  }));
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      writes: [
-        {
-          update: {
-            name: docName,
-            fields: toFirestoreFields(fields),
-          },
-          currentDocument: { exists: false },
-          updateTransforms: fieldTransforms,
-        },
-      ],
-    }),
-    cache: 'no-store',
-  });
-
-  if (!res.ok) {
-    return { ok: false, status: res.status, error: await res.text() };
-  }
-  return { ok: true, status: 200 };
-}
-
-export async function firestoreRestCommitUpdateWithServerTime(
-  idToken: string,
-  documentPath: string,
-  fields: Record<string, unknown>,
-  timestampFields: string[]
-): Promise<{ ok: boolean; status: number; error?: string }> {
-  const docName = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/${documentPath}`;
-  const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents:commit`;
-
-  const fieldPaths = Object.keys(fields);
-  const fieldTransforms = timestampFields.map((fieldPath) => ({
-    fieldPath,
-    setToServerValue: 'REQUEST_TIME',
-  }));
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      writes: [
-        {
-          update: {
-            name: docName,
-            fields: toFirestoreFields(fields),
-          },
-          updateMask: { fieldPaths },
-          currentDocument: { exists: true },
-          updateTransforms: fieldTransforms,
-        },
-      ],
-    }),
-    cache: 'no-store',
-  });
-
-  if (!res.ok) {
-    return { ok: false, status: res.status, error: await res.text() };
-  }
-  return { ok: true, status: 200 };
 }
 
 export function validateSafeHttpsWebhookUrl(rawUrl: string): {
@@ -389,7 +269,12 @@ export function validateSafeHttpsWebhookUrl(rawUrl: string): {
       return { valid: false, reason: 'Private or link-local IPv4 targets are blocked.' };
     }
   } else if (ipType === 6) {
-    if (host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
+    if (
+      host === '::1' ||
+      host.startsWith('fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd')
+    ) {
       return { valid: false, reason: 'Private or loopback IPv6 targets are blocked.' };
     }
   }

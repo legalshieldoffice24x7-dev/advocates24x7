@@ -1,4 +1,4 @@
-// Synchronized with firebase-blueprint.json & firestore.rules
+// Shared field limits, roles, and validation helpers for LEGAL SHIELD
 
 export const VALID_ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
 

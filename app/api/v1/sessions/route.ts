@@ -1,11 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getStore, persistStore, sortDescByCreatedAt } from '@/lib/app-store';
+import { verifySessionBearerToken } from '@/lib/server-auth';
 import {
-  firestoreRestCommitCreateWithServerTime,
-  firestoreRestCommitUpdateWithServerTime,
-  firestoreRestRunQuery,
-  verifyFirebaseBearerToken,
-} from '@/lib/server-auth';
-import {
+  CheckInStatus,
   DEFAULT_EVENT_SESSIONS,
   EVENT_SESSION_CATEGORIES,
   EventSessionCategory,
@@ -41,55 +38,14 @@ const VALID_PORTAL_INTENTS: PortalIntent[] = [
 
 const VALID_CHECKIN_STATUSES = ['REGISTERED', 'CHECKED_IN', 'ATTENDED', 'SKIPPED'] as const;
 
-function sortByCreatedAtDesc(rows: Record<string, unknown>[]): Record<string, unknown>[] {
-  return [...rows].sort((a, b) => {
-    const aStr = typeof a.createdAt === 'string' ? a.createdAt : '';
-    const bStr = typeof b.createdAt === 'string' ? b.createdAt : '';
-    return bStr.localeCompare(aStr);
-  });
-}
-
 export async function GET(req: NextRequest) {
-  const caller = await verifyFirebaseBearerToken(req);
+  const caller = await verifySessionBearerToken(req);
   const categoryFilter = req.nextUrl.searchParams.get('category')?.trim() || '';
   const statusFilter = req.nextUrl.searchParams.get('status')?.trim() || '';
   const scopeAll = req.nextUrl.searchParams.get('scope') === 'all';
 
-  const dbSessionsRes = await firestoreRestRunQuery(
-    caller?.idToken || null,
-    'eventSessions',
-    undefined,
-    30,
-    true
-  );
-
-  const sessionMap = new Map<string, EventSessionItem>();
-  for (const s of DEFAULT_EVENT_SESSIONS) {
-    sessionMap.set(s.sessionId, s);
-  }
-
-  if (dbSessionsRes.ok) {
-    for (const row of dbSessionsRes.rows) {
-      const sid = typeof row.sessionId === 'string' ? row.sessionId : '';
-      if (!sid) continue;
-      sessionMap.set(sid, {
-        sessionId: sid,
-        title: String(row.title || 'Legal Shield Session'),
-        category: (row.category as EventSessionCategory) || 'Portal Onboarding Orientation',
-        description: String(row.description || ''),
-        hostName: String(row.hostName || 'Legal Shield Panel'),
-        city: String(row.city || 'Pan-India'),
-        mode: (row.mode as EventSessionItem['mode']) || 'Online Live Session',
-        scheduledDate: String(row.scheduledDate || 'Upcoming'),
-        scheduledTime: String(row.scheduledTime || '07:00 PM IST'),
-        durationMinutes: Number(row.durationMinutes || 30),
-        capacity: Number(row.capacity || 150),
-        status: (row.status as EventSessionStatus) || 'UPCOMING',
-      });
-    }
-  }
-
-  let sessions = Array.from(sessionMap.values());
+  const store = getStore();
+  let sessions: EventSessionItem[] = Object.values(store.eventSessions);
   if (categoryFilter) {
     sessions = sessions.filter((s) => s.category === categoryFilter);
   }
@@ -97,20 +53,17 @@ export async function GET(req: NextRequest) {
     sessions = sessions.filter((s) => s.status === statusFilter);
   }
 
-  let myRegistrations: Record<string, unknown>[] = [];
+  let myRegistrations: ReturnType<typeof sortDescByCreatedAt> = [];
   let registrationError: string | undefined;
+
   if (caller && caller.emailVerified) {
-    const regRes = await firestoreRestRunQuery(
-      caller.idToken,
-      'sessionRegistrations',
-      scopeAll ? undefined : caller.uid,
-      25,
-      true
-    );
-    if (regRes.ok) {
-      myRegistrations = sortByCreatedAtDesc(regRes.rows);
-    } else if (regRes.status === 403) {
-      registrationError = 'Requested registration scope is restricted by security rules.';
+    if (scopeAll && caller.role !== 'coordinator' && caller.role !== 'admin') {
+      registrationError = 'Requested registration scope requires Coordinator or Admin access.';
+    } else {
+      const rows = Object.values(store.sessionRegistrations).filter((r) =>
+        scopeAll ? true : r.userId === caller.uid
+      );
+      myRegistrations = sortDescByCreatedAt(rows).slice(0, 40);
     }
   }
 
@@ -124,10 +77,10 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const caller = await verifyFirebaseBearerToken(req);
+  const caller = await verifySessionBearerToken(req);
   if (!caller || !caller.emailVerified) {
     return NextResponse.json(
-      { error: 'Unauthorized: Verified Firebase Bearer token required.' },
+      { error: 'Unauthorized: Verified session Bearer token required.' },
       { status: 401 }
     );
   }
@@ -139,9 +92,40 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
   }
 
+  const store = getStore();
   const action = typeof body.action === 'string' ? body.action.trim() : 'register';
 
+  if (action === 'seed_defaults') {
+    if (caller.role !== 'coordinator' && caller.role !== 'admin') {
+      return NextResponse.json(
+        { error: 'Forbidden: Operations Coordinator or Admin role required.' },
+        { status: 403 }
+      );
+    }
+    const now = new Date().toISOString();
+    for (const s of DEFAULT_EVENT_SESSIONS) {
+      store.eventSessions[s.sessionId] = {
+        ...s,
+        createdBy: caller.uid,
+        createdAt: store.eventSessions[s.sessionId]?.createdAt || now,
+        updatedAt: now,
+      };
+    }
+    persistStore();
+    return NextResponse.json({ seeded: true, count: DEFAULT_EVENT_SESSIONS.length });
+  }
+
   if (action === 'create_session') {
+    if (caller.role !== 'coordinator' && caller.role !== 'admin') {
+      return NextResponse.json(
+        {
+          error:
+            'Forbidden: Operations Coordinator or Admin role required to publish event sessions.',
+        },
+        { status: 403 }
+      );
+    }
+
     const rawSessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
     const sessionId =
       rawSessionId && VALID_ID_REGEX.test(rawSessionId)
@@ -188,38 +172,25 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const writeRes = await firestoreRestCommitCreateWithServerTime(
-      caller.idToken,
-      `eventSessions/${sessionId}`,
-      {
-        sessionId,
-        title: sanitizeString(title, FIELD_LIMITS.SESSION_TITLE_MAX),
-        category,
-        description: sanitizeString(description, FIELD_LIMITS.DESCRIPTION_MAX),
-        hostName: sanitizeString(hostName, FIELD_LIMITS.SESSION_HOST_MAX),
-        city: sanitizeString(city, FIELD_LIMITS.CITY_MAX),
-        mode,
-        scheduledDate: sanitizeString(scheduledDate, 40),
-        scheduledTime: sanitizeString(scheduledTime, 32),
-        durationMinutes,
-        capacity,
-        status,
-        createdBy: caller.uid,
-      },
-      ['createdAt', 'updatedAt']
-    );
-
-    if (!writeRes.ok) {
-      return NextResponse.json(
-        {
-          error:
-            writeRes.status === 403
-              ? 'Forbidden: Operations Coordinator or Admin role required to publish event sessions.'
-              : 'Unable to create event session.',
-        },
-        { status: writeRes.status === 403 ? 403 : 500 }
-      );
-    }
+    const now = new Date().toISOString();
+    store.eventSessions[sessionId] = {
+      sessionId,
+      title: sanitizeString(title, FIELD_LIMITS.SESSION_TITLE_MAX),
+      category: category as EventSessionCategory,
+      description: sanitizeString(description, FIELD_LIMITS.DESCRIPTION_MAX),
+      hostName: sanitizeString(hostName, FIELD_LIMITS.SESSION_HOST_MAX),
+      city: sanitizeString(city, FIELD_LIMITS.CITY_MAX),
+      mode: mode as EventSessionItem['mode'],
+      scheduledDate: sanitizeString(scheduledDate, 40),
+      scheduledTime: sanitizeString(scheduledTime, 32),
+      durationMinutes,
+      capacity,
+      status,
+      createdBy: caller.uid,
+      createdAt: now,
+      updatedAt: now,
+    };
+    persistStore();
 
     return NextResponse.json(
       {
@@ -237,10 +208,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Valid sessionId is required.' }, { status: 400 });
   }
 
-  const matchedDefault = DEFAULT_EVENT_SESSIONS.find((s) => s.sessionId === sessionId);
+  const matchedSession =
+    store.eventSessions[sessionId] ||
+    DEFAULT_EVENT_SESSIONS.find((s) => s.sessionId === sessionId);
   const rawTitle = typeof body.sessionTitle === 'string' ? body.sessionTitle.trim() : '';
-  const sessionTitle = matchedDefault?.title || rawTitle;
-  if (sessionTitle.length < 3) {
+  const sessionTitle = matchedSession?.title || rawTitle;
+  if (!matchedSession && sessionTitle.length < 3) {
     return NextResponse.json({ error: 'sessionTitle is required.' }, { status: 400 });
   }
 
@@ -252,13 +225,7 @@ export async function POST(req: NextRequest) {
     typeof body.attendeeEmail === 'string' && body.attendeeEmail.trim().length >= 3
       ? body.attendeeEmail.trim()
       : caller.email;
-  const attendeeRole =
-    typeof body.attendeeRole === 'string' &&
-    ['client', 'advocate', 'coordinator', 'admin'].includes(body.attendeeRole.trim())
-      ? body.attendeeRole.trim()
-      : 'client';
-  const attendanceMode =
-    body.attendanceMode === 'In-Person' ? 'In-Person' : 'Online';
+  const attendanceMode = body.attendanceMode === 'In-Person' ? 'In-Person' : 'Online';
   const portalIntent =
     typeof body.portalIntent === 'string' &&
     VALID_PORTAL_INTENTS.includes(body.portalIntent.trim() as PortalIntent)
@@ -267,39 +234,27 @@ export async function POST(req: NextRequest) {
   const checkInStatus =
     typeof body.checkInStatus === 'string' &&
     ['REGISTERED', 'CHECKED_IN', 'SKIPPED'].includes(body.checkInStatus.trim())
-      ? body.checkInStatus.trim()
+      ? (body.checkInStatus.trim() as CheckInStatus)
       : 'CHECKED_IN';
 
   const registrationRef = generateCaseRef('SES');
-  const writeRes = await firestoreRestCommitCreateWithServerTime(
-    caller.idToken,
-    `sessionRegistrations/${registrationRef}`,
-    {
-      registrationRef,
-      sessionId,
-      sessionTitle: sanitizeString(sessionTitle, FIELD_LIMITS.SESSION_TITLE_MAX),
-      userId: caller.uid,
-      attendeeName: sanitizeString(attendeeName, FIELD_LIMITS.NAME_MAX),
-      attendeeEmail: sanitizeString(attendeeEmail, FIELD_LIMITS.EMAIL_MAX),
-      attendeeRole,
-      attendanceMode,
-      portalIntent,
-      checkInStatus,
-    },
-    ['createdAt', 'updatedAt']
-  );
-
-  if (!writeRes.ok) {
-    return NextResponse.json(
-      {
-        error:
-          writeRes.status === 403
-            ? 'Database security rules rejected session registration. Ensure session exists and account is verified.'
-            : 'Unable to record event session registration.',
-      },
-      { status: writeRes.status === 403 ? 403 : 500 }
-    );
-  }
+  const now = new Date().toISOString();
+  store.sessionRegistrations[registrationRef] = {
+    id: registrationRef,
+    registrationRef,
+    sessionId,
+    sessionTitle: sanitizeString(sessionTitle, FIELD_LIMITS.SESSION_TITLE_MAX),
+    userId: caller.uid,
+    attendeeName: sanitizeString(attendeeName, FIELD_LIMITS.NAME_MAX),
+    attendeeEmail: sanitizeString(attendeeEmail, FIELD_LIMITS.EMAIL_MAX),
+    attendeeRole: caller.role,
+    attendanceMode,
+    portalIntent,
+    checkInStatus,
+    createdAt: now,
+    updatedAt: now,
+  };
+  persistStore();
 
   return NextResponse.json(
     {
@@ -317,10 +272,10 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const caller = await verifyFirebaseBearerToken(req);
+  const caller = await verifySessionBearerToken(req);
   if (!caller || !caller.emailVerified) {
     return NextResponse.json(
-      { error: 'Unauthorized: Verified Firebase Bearer token required.' },
+      { error: 'Unauthorized: Verified session Bearer token required.' },
       { status: 401 }
     );
   }
@@ -332,9 +287,17 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
   }
 
+  const store = getStore();
   const target = typeof body.target === 'string' ? body.target : 'registration';
 
   if (target === 'session') {
+    if (caller.role !== 'coordinator' && caller.role !== 'admin') {
+      return NextResponse.json(
+        { error: 'Forbidden: Coordinator/Admin privileges required.' },
+        { status: 403 }
+      );
+    }
+
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
     const status = typeof body.status === 'string' ? body.status.trim() : '';
     if (
@@ -348,24 +311,13 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const updateRes = await firestoreRestCommitUpdateWithServerTime(
-      caller.idToken,
-      `eventSessions/${sessionId}`,
-      { status },
-      ['updatedAt']
-    );
-
-    if (!updateRes.ok) {
-      return NextResponse.json(
-        {
-          error:
-            updateRes.status === 403
-              ? 'Forbidden: Coordinator/Admin privileges required.'
-              : 'Unable to update event session status.',
-        },
-        { status: updateRes.status === 403 ? 403 : 500 }
-      );
+    const session = store.eventSessions[sessionId];
+    if (!session) {
+      return NextResponse.json({ error: 'Event session not found.' }, { status: 404 });
     }
+    session.status = status as EventSessionStatus;
+    session.updatedAt = new Date().toISOString();
+    persistStore();
     return NextResponse.json({ updated: true, sessionId, status });
   }
 
@@ -384,35 +336,28 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
-  const updateFields: Record<string, unknown> = { checkInStatus };
+  const registration = store.sessionRegistrations[registrationRef];
+  if (!registration) {
+    return NextResponse.json({ error: 'Session registration not found.' }, { status: 404 });
+  }
+
+  const isCoordinator = caller.role === 'coordinator' || caller.role === 'admin';
+  if (registration.userId !== caller.uid && !isCoordinator) {
+    return NextResponse.json({ error: 'Forbidden: Unauthorized access.' }, { status: 403 });
+  }
+
+  registration.checkInStatus = checkInStatus as CheckInStatus;
   if (body.attendanceMode === 'Online' || body.attendanceMode === 'In-Person') {
-    updateFields.attendanceMode = body.attendanceMode;
+    registration.attendanceMode = body.attendanceMode;
   }
   if (
     typeof body.portalIntent === 'string' &&
     VALID_PORTAL_INTENTS.includes(body.portalIntent as PortalIntent)
   ) {
-    updateFields.portalIntent = body.portalIntent;
+    registration.portalIntent = body.portalIntent as PortalIntent;
   }
-
-  const updateRes = await firestoreRestCommitUpdateWithServerTime(
-    caller.idToken,
-    `sessionRegistrations/${registrationRef}`,
-    updateFields,
-    ['updatedAt']
-  );
-
-  if (!updateRes.ok) {
-    return NextResponse.json(
-      {
-        error:
-          updateRes.status === 403
-            ? 'Forbidden by database security rules.'
-            : 'Unable to update session registration.',
-      },
-      { status: updateRes.status === 403 ? 403 : 500 }
-    );
-  }
+  registration.updatedAt = new Date().toISOString();
+  persistStore();
 
   return NextResponse.json({ updated: true, registrationRef, checkInStatus });
 }

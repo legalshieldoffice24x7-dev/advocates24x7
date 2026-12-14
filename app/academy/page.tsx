@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   GraduationCap,
@@ -17,9 +17,7 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { buildWhatsAppDeepLink } from '@/lib/whatsapp-config';
-import { collection, doc, getDoc, limit, onSnapshot, query, where } from 'firebase/firestore';
-import { OperationType, db, handleFirestoreError } from '@/lib/firebase';
-import { useFirebase } from '@/components/FirebaseProvider';
+import { useAuth } from '@/components/AuthProvider';
 import { RolePortalNav } from '@/components/RolePortalNav';
 import {
   ACADEMY_FACULTY_TIERS,
@@ -28,7 +26,6 @@ import {
   AcademyFacultyTier,
   AcademySessionFormat,
   AcademySessionItem,
-  AcademySessionStatus,
   DEFAULT_ACADEMY_SESSIONS,
 } from '@/lib/academy-data';
 import { ADVOCATES, STATE_BAR_COUNCILS } from '@/lib/advocates-data';
@@ -54,9 +51,10 @@ export default function AdvocatesAcademyPage() {
     isCoordinator,
     isAdmin,
     linkedAdvocateId,
-    signInWithGoogle,
+    barCouncilId: userBarCouncilId,
+    openSignInModal,
     getIdToken,
-  } = useFirebase();
+  } = useAuth();
 
   const canAccessAcademy = isAdvocate || isCoordinator || isAdmin;
 
@@ -80,118 +78,75 @@ export default function AdvocatesAcademyPage() {
   const [confirmedRef, setConfirmedRef] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    const unsub = onSnapshot(
-      query(collection(db, 'academySessions'), limit(30)),
-      (snap) => {
-        setDbSessions(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              sessionId: String(data.sessionId || d.id),
-              title: String(data.title || 'Advocates Academy Session'),
-              facultyName: String(data.facultyName || ''),
-              facultyTitle: String(data.facultyTitle || ''),
-              facultyTier:
-                (data.facultyTier as AcademyFacultyTier) || 'Ex-Judicial Officer',
-              practiceFocus: String(data.practiceFocus || ''),
-              format: (data.format as AcademySessionFormat) || 'Online Live',
-              cityVenue: String(data.cityVenue || ''),
-              scheduledDate: String(data.scheduledDate || ''),
-              scheduledTime: String(data.scheduledTime || ''),
-              durationMinutes: Number(data.durationMinutes || 90),
-              seatCapacity: Number(data.seatCapacity || 100),
-              curriculumNotes: String(data.curriculumNotes || ''),
-              status: (data.status as AcademySessionStatus) || 'OPEN',
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'academySessions')
-    );
+  const fetchAcademyData = useCallback(async () => {
+    const token = await getIdToken();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
 
-    return () => unsub();
-  }, []);
+    const res = await fetch('/api/v1/academy', { headers, cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (Array.isArray(data.sessions)) {
+      setDbSessions(data.sessions as AcademySessionItem[]);
+    }
+    if (Array.isArray(data.enrollments)) {
+      setMyEnrollments(
+        data.enrollments.map((item: Record<string, unknown>) => ({
+          id: String(item.enrollmentRef || item.id),
+          enrollmentRef: String(item.enrollmentRef || item.id),
+          sessionId: String(item.sessionId || ''),
+          sessionTitle: String(item.sessionTitle || ''),
+          barCouncilId: String(item.barCouncilId || ''),
+          stateBarCouncil: String(item.stateBarCouncil || ''),
+          practiceCity: String(item.practiceCity || ''),
+          attendanceMode:
+            item.attendanceMode === 'Offline Classroom'
+              ? ('Offline Classroom' as const)
+              : ('Online Live' as const),
+          status: (item.status as AcademyEnrollmentStatus) || 'ENROLLED',
+          createdAtMs: item.createdAt ? new Date(String(item.createdAt)).getTime() : 0,
+        }))
+      );
+    } else {
+      setMyEnrollments([]);
+    }
+  }, [getIdToken]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void fetchAcademyData();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [fetchAcademyData, user?.uid, canAccessAcademy]);
 
   const uid = user?.uid;
   const emailVerified = Boolean(user?.emailVerified);
 
   useEffect(() => {
     if (!authReady || !uid || !emailVerified || !canAccessAcademy) return;
-
-    let cancelled = false;
-    const matchedAdv = ADVOCATES.find((a) => a.id === linkedAdvocateId);
-
-    getDoc(doc(db, 'verifiedAdvocates', uid))
-      .then((snap) => {
-        if (cancelled) return;
-        const data = snap.exists() ? snap.data() : null;
-        setAdvocateName((prev) =>
-          prev ||
-          (typeof data?.fullName === 'string' && data.fullName) ||
-          user?.displayName ||
-          matchedAdv?.fullName ||
-          ''
-        );
-        setBarCouncilId((prev) =>
-          prev ||
-          (typeof data?.barCouncilId === 'string' && data.barCouncilId) ||
-          matchedAdv?.barCouncilId ||
-          ''
-        );
-        if (matchedAdv?.stateBarCouncil) {
-          setStateBarCouncil(matchedAdv.stateBarCouncil);
-        }
-        if (matchedAdv?.city) {
-          setPracticeCity(matchedAdv.city);
-        }
-      })
-      .catch(() => {
-        // Fallback to user profile details if verifiedAdvocates record is coordinator-only
-        if (cancelled) return;
-        setAdvocateName((prev) => prev || user?.displayName || '');
-      });
-
-    const qEnroll = query(
-      collection(db, 'academyEnrollments'),
-      where('userId', '==', uid),
-      limit(25)
-    );
-
-    const unsubEnroll = onSnapshot(
-      qEnroll,
-      (snap) => {
-        const list: MyAcademyEnrollment[] = snap.docs
-          .map((d) => {
-            const data = d.data();
-            const ts = data.createdAt?.toMillis ? data.createdAt.toMillis() : 0;
-            return {
-              id: d.id,
-              enrollmentRef: String(data.enrollmentRef || d.id),
-              sessionId: String(data.sessionId || ''),
-              sessionTitle: String(data.sessionTitle || ''),
-              barCouncilId: String(data.barCouncilId || ''),
-              stateBarCouncil: String(data.stateBarCouncil || ''),
-              practiceCity: String(data.practiceCity || ''),
-              attendanceMode:
-                data.attendanceMode === 'Offline Classroom'
-                  ? ('Offline Classroom' as const)
-                  : ('Online Live' as const),
-              status: (data.status as AcademyEnrollmentStatus) || 'ENROLLED',
-              createdAtMs: ts,
-            };
-          })
-          .sort((a, b) => b.createdAtMs - a.createdAtMs);
-        setMyEnrollments(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'academyEnrollments')
-    );
-
-    return () => {
-      cancelled = true;
-      unsubEnroll();
-    };
-  }, [authReady, uid, emailVerified, canAccessAcademy, linkedAdvocateId, user?.displayName]);
+    const timer = setTimeout(() => {
+      const matchedAdv = ADVOCATES.find((a) => a.id === linkedAdvocateId);
+      setAdvocateName((prev) => prev || user?.displayName || matchedAdv?.fullName || '');
+      setBarCouncilId(
+        (prev) => prev || userBarCouncilId || matchedAdv?.barCouncilId || ''
+      );
+      if (matchedAdv?.stateBarCouncil) {
+        setStateBarCouncil(matchedAdv.stateBarCouncil);
+      }
+      if (matchedAdv?.city) {
+        setPracticeCity(matchedAdv.city);
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [
+    authReady,
+    uid,
+    emailVerified,
+    canAccessAcademy,
+    linkedAdvocateId,
+    userBarCouncilId,
+    user?.displayName,
+  ]);
 
   const mergedSessions = useMemo(() => {
     const map = new Map<string, AcademySessionItem>();
@@ -228,7 +183,10 @@ export default function AdvocatesAcademyPage() {
     setConfirmedRef(null);
 
     if (!user) {
-      await signInWithGoogle();
+      await openSignInModal({
+        promptMessage:
+          'Sign in with your verified Advocate account to reserve an Advocates Academy seat.',
+      });
       return;
     }
 
@@ -243,7 +201,7 @@ export default function AdvocatesAcademyPage() {
     try {
       const token = await getIdToken();
       if (!token) {
-        setErrorMsg('Verified Google session token required.');
+        setErrorMsg('Verified Advocate session token required.');
         setSubmitting(false);
         return;
       }
@@ -274,6 +232,7 @@ export default function AdvocatesAcademyPage() {
       }
 
       setConfirmedRef(data.enrollmentRef);
+      await fetchAcademyData();
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Unable to submit Academy enrollment.'
@@ -289,7 +248,7 @@ export default function AdvocatesAcademyPage() {
   ) => {
     const token = await getIdToken();
     if (!token) return;
-    await fetch('/api/v1/academy', {
+    const res = await fetch('/api/v1/academy', {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -301,6 +260,9 @@ export default function AdvocatesAcademyPage() {
         status,
       }),
     });
+    if (res.ok) {
+      await fetchAcademyData();
+    }
   };
 
   return (
@@ -518,12 +480,17 @@ export default function AdvocatesAcademyPage() {
               <div className="space-y-4">
                 <p className="text-xs text-slate-600 leading-relaxed">
                   Enrollment in LEGAL SHIELD Advocates Academy is restricted exclusively to Bar
-                  Council enrolled Advocates. Sign in with your verified Advocate Google account to
-                  reserve an Online Live or Offline Classroom seat.
+                  Council enrolled Advocates. Sign in with your verified Advocate account to reserve
+                  an Online Live or Offline Classroom seat.
                 </p>
                 <button
                   type="button"
-                  onClick={signInWithGoogle}
+                  onClick={() =>
+                    openSignInModal({
+                      promptMessage:
+                        'Sign in with your verified Advocate account to enroll in Advocates Academy.',
+                    })
+                  }
                   className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg"
                 >
                   <LogIn className="w-4 h-4" />

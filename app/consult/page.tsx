@@ -13,16 +13,14 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { buildWhatsAppDeepLink } from '@/lib/whatsapp-config';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import {
   ADVOCATES,
   ADVOCATE_PRACTICE_AREAS,
   ConsultationMode,
 } from '@/lib/advocates-data';
 import { LANGUAGES_SUPPORTED } from '@/lib/legal-data';
-import { FIELD_LIMITS, generateCaseRef, sanitizeString } from '@/lib/validation';
-import { OperationType, db, handleFirestoreError } from '@/lib/firebase';
-import { useFirebase } from '@/components/FirebaseProvider';
+import { FIELD_LIMITS } from '@/lib/validation';
+import { useAuth } from '@/components/AuthProvider';
 
 const CONSULTATION_MODES: ConsultationMode[] = [
   'Video Consultation',
@@ -36,7 +34,7 @@ function ConsultBookingInner() {
   const preselectedAdvocateId = searchParams.get('advocate') || '';
   const preselectedArea = searchParams.get('area') || 'Criminal Law';
 
-  const { user, signInWithGoogle } = useFirebase();
+  const { user, openSignInModal, getIdToken } = useAuth();
 
   const [legalProblem, setLegalProblem] = useState('');
   const [city, setCity] = useState('');
@@ -103,39 +101,45 @@ function ConsultBookingInner() {
       return;
     }
 
-    let activeUser = user;
-    if (!activeUser) {
-      activeUser = await signInWithGoogle();
-    }
-    if (!activeUser || !activeUser.emailVerified) {
-      setErrorMsg('Please sign in with your verified Google account to confirm the appointment.');
-      return;
+    let token = await getIdToken();
+    if (!user || !token) {
+      const authRes = await openSignInModal({
+        promptMessage: 'Sign in or create an account to confirm your advocate consultation.',
+      });
+      if (!authRes) {
+        setErrorMsg('Please sign in to confirm the appointment.');
+        return;
+      }
+      token = authRes.token;
     }
 
     setBooking(true);
-    const caseRef = generateCaseRef('CON');
     try {
-      await setDoc(doc(db, 'consultations', caseRef), {
-        caseRef,
-        userId: activeUser.uid,
-        advocateId: activeAdvocate.id,
-        advocateName: sanitizeString(activeAdvocate.fullName, FIELD_LIMITS.NAME_MAX),
-        legalProblem: sanitizeString(legalProblem, FIELD_LIMITS.LEGAL_PROBLEM_MAX),
-        city: sanitizeString(city || activeAdvocate.city, FIELD_LIMITS.CITY_MAX),
-        practiceArea: sanitizeString(practiceArea, FIELD_LIMITS.PRACTICE_AREA_MAX),
-        preferredLanguage: sanitizeString(preferredLanguage, FIELD_LIMITS.LANGUAGE_MAX),
-        consultationMode,
-        slotDate: sanitizeString(slotToBook.date, FIELD_LIMITS.SLOT_MAX),
-        slotTime: sanitizeString(slotToBook.time, FIELD_LIMITS.SLOT_MAX),
-        feeAmount: activeAdvocate.consultationFeeInr,
-        status: 'CONFIRMED',
-        notes: sanitizeString(notes, FIELD_LIMITS.NOTES_MAX),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const res = await fetch('/api/v1/consultations', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          advocateId: activeAdvocate.id,
+          legalProblem,
+          city: city || activeAdvocate.city,
+          practiceArea,
+          preferredLanguage,
+          consultationMode,
+          slotDate: slotToBook.date,
+          slotTime: slotToBook.time,
+          notes,
+        }),
       });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to confirm appointment.');
+      }
 
       setConfirmedBooking({
-        caseRef,
+        caseRef: data.caseRef,
         advocateName: activeAdvocate.fullName,
         slotDate: slotToBook.date,
         slotTime: slotToBook.time,
@@ -143,7 +147,7 @@ function ConsultBookingInner() {
         feeAmount: activeAdvocate.consultationFeeInr,
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `consultations/${caseRef}`);
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to book consultation.');
     } finally {
       setBooking(false);
     }
@@ -180,7 +184,7 @@ function ConsultBookingInner() {
               </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500">Consultation Mode & Fee</p>
+              <p className="text-xs text-slate-500">Consultation Mode &amp; Fee</p>
               <p className="font-semibold text-slate-950 tabular-nums">
                 {confirmedBooking.mode} · Rs {confirmedBooking.feeAmount}
               </p>
@@ -234,7 +238,7 @@ function ConsultBookingInner() {
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 space-y-10">
       <div className="max-w-3xl space-y-2">
         <p className="text-xs font-semibold text-slate-500">
-          Transparent Appointment Discovery & Booking
+          Transparent Appointment Discovery &amp; Booking
         </p>
         <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-950">
           Book a Legal Consultation
@@ -287,9 +291,7 @@ function ConsultBookingInner() {
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-slate-800">
-                  City
-                </label>
+                <label className="block text-xs font-semibold text-slate-800">City</label>
                 <input
                   type="text"
                   value={city}
@@ -340,7 +342,7 @@ function ConsultBookingInner() {
 
           <div className="p-6 rounded-xl bg-white border border-slate-200 space-y-4">
             <h2 className="text-base font-bold text-slate-950">
-              02. Available Advocates & Appointment Slots
+              02. Available Advocates &amp; Appointment Slots
             </h2>
 
             <div className="space-y-3">

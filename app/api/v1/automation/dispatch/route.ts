@@ -1,17 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import {
-  firestoreRestCommitCreateWithServerTime,
-  firestoreRestCommitUpdateWithServerTime,
-  verifyFirebaseBearerToken,
-} from '@/lib/server-auth';
+import { getStore, persistStore } from '@/lib/app-store';
 import { computeAutomatedDispatch } from '@/lib/automation-engine';
+import { verifySessionBearerToken } from '@/lib/server-auth';
 import { FIELD_LIMITS, generateCaseRef, sanitizeString, VALID_ID_REGEX } from '@/lib/validation';
 
 export async function POST(req: NextRequest) {
-  const caller = await verifyFirebaseBearerToken(req);
+  const caller = await verifySessionBearerToken(req);
   if (!caller || !caller.emailVerified) {
     return NextResponse.json(
-      { error: 'Unauthorized: Verified Firebase Bearer token required.' },
+      { error: 'Unauthorized: Verified session Bearer token required.' },
       { status: 401 }
     );
   }
@@ -23,6 +20,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
   }
 
+  const store = getStore();
   const issueType =
     typeof body.issueType === 'string' && body.issueType.trim()
       ? body.issueType.trim()
@@ -39,56 +37,61 @@ export async function POST(req: NextRequest) {
     city,
     state,
     preferredLanguage,
+    liveOverrides: store.advocateStatuses,
   });
 
   let appliedToDatabase = false;
   let applyError: string | null = null;
 
   if (apply && caseRef && VALID_ID_REGEX.test(caseRef)) {
-    const updateRes = await firestoreRestCommitUpdateWithServerTime(
-      caller.idToken,
-      `emergencyCases/${caseRef}`,
-      {
-        status: recommendation.suggestedStatus,
-        assignedAdvocateId: recommendation.recommendedAdvocate.id,
-        assignedAdvocateName: sanitizeString(
-          recommendation.recommendedAdvocate.fullName,
-          FIELD_LIMITS.NAME_MAX
-        ),
-        estimatedResponseWindow: sanitizeString(
-          recommendation.estimatedResponseWindow,
-          80
-        ),
-      },
-      ['updatedAt']
-    );
-
-    if (updateRes.ok) {
-      appliedToDatabase = true;
-      const logId = generateCaseRef('AUT');
-      await firestoreRestCommitCreateWithServerTime(
-        caller.idToken,
-        `automationLogs/${logId}`,
-        {
-          logId,
-          ruleName: 'Auto-Match Duty Advocate on Emergency Intake',
-          triggerEvent: 'EMERGENCY_CASE_CREATED',
-          targetCollection: 'emergencyCases',
-          targetDocId: caseRef,
-          status: 'EXECUTED',
-          summary: sanitizeString(
-            `API Auto-Dispatch matched ${recommendation.recommendedAdvocate.fullName} (Score ${recommendation.matchScore}/100: ${recommendation.matchReasons.join(', ')}).`,
-            600
-          ),
-          triggeredByUid: caller.uid,
-        },
-        ['createdAt']
-      );
+    if (caller.role !== 'coordinator' && caller.role !== 'admin') {
+      applyError = 'Caller lacks coordinator/admin permission to apply dispatch directly.';
+    } else if (!store.emergencyCases[caseRef]) {
+      applyError = 'Unable to update target emergency case.';
     } else {
-      applyError =
-        updateRes.status === 403
-          ? 'Caller lacks coordinator/admin permission to apply dispatch directly.'
-          : 'Unable to update target emergency case.';
+      const now = new Date().toISOString();
+      const target = store.emergencyCases[caseRef];
+      target.status = recommendation.suggestedStatus;
+      target.assignedAdvocateId = recommendation.recommendedAdvocate.id;
+      target.assignedAdvocateName = sanitizeString(
+        recommendation.recommendedAdvocate.fullName,
+        FIELD_LIMITS.NAME_MAX
+      );
+      target.estimatedResponseWindow = sanitizeString(
+        recommendation.estimatedResponseWindow,
+        80
+      );
+      target.updatedAt = now;
+      target.activityLogs.push({
+        id: `log_${Date.now().toString(36)}`,
+        authorId: caller.uid,
+        actorRole: 'operations',
+        status: recommendation.suggestedStatus,
+        note: sanitizeString(
+          `Automated Dispatch assigned ${recommendation.recommendedAdvocate.fullName} (Score ${recommendation.matchScore}/100 · ${recommendation.matchReasons.join(', ')}).`,
+          FIELD_LIMITS.LOG_NOTE_MAX
+        ),
+        createdAt: now,
+      });
+
+      const logId = generateCaseRef('AUT');
+      store.automationLogs[logId] = {
+        id: logId,
+        logId,
+        ruleName: 'Auto-Match Duty Advocate on Emergency Intake',
+        triggerEvent: 'EMERGENCY_CASE_CREATED',
+        targetCollection: 'emergencyCases',
+        targetDocId: caseRef,
+        status: 'EXECUTED',
+        summary: sanitizeString(
+          `API Auto-Dispatch matched ${recommendation.recommendedAdvocate.fullName} (Score ${recommendation.matchScore}/100: ${recommendation.matchReasons.join(', ')}).`,
+          600
+        ),
+        triggeredByUid: caller.uid,
+        createdAt: now,
+      };
+      persistStore();
+      appliedToDatabase = true;
     }
   }
 

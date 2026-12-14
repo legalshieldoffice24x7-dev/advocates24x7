@@ -4,12 +4,12 @@ import React from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { Shield, Briefcase, Users, Terminal, CalendarClock, GraduationCap } from 'lucide-react';
-import { useFirebase } from '@/components/FirebaseProvider';
+import { useAuth } from '@/components/AuthProvider';
 import { USER_ROLES } from '@/lib/validation';
 
 export function RolePortalNav() {
   const pathname = usePathname();
-  const { user, role, isAdmin, isCoordinator, isAdvocate } = useFirebase();
+  const { user, role, isAdmin, isCoordinator, isAdvocate } = useAuth();
 
   const roleMeta = USER_ROLES.find((r) => r.value === role) || USER_ROLES[0];
 

@@ -14,15 +14,13 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { buildWhatsAppDeepLink } from '@/lib/whatsapp-config';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import legalDocsImg from '@/src/assets/images/legal_documentation_1796606532920.jpg';
 import { DOCUMENT_TYPES, DOCUMENTATION_WORKFLOW_STEPS } from '@/lib/legal-data';
-import { FIELD_LIMITS, generateCaseRef, sanitizeString } from '@/lib/validation';
-import { OperationType, db, handleFirestoreError } from '@/lib/firebase';
-import { useFirebase } from '@/components/FirebaseProvider';
+import { FIELD_LIMITS, sanitizeString } from '@/lib/validation';
+import { useAuth } from '@/components/AuthProvider';
 
 export default function DocumentationPage() {
-  const { user, signInWithGoogle } = useFirebase();
+  const { user, openSignInModal, getIdToken } = useAuth();
 
   const [documentType, setDocumentType] = useState<string>(DOCUMENT_TYPES[0]);
   const [title, setTitle] = useState('');
@@ -64,39 +62,46 @@ export default function DocumentationPage() {
       return;
     }
 
-    let activeUser = user;
-    if (!activeUser) {
-      activeUser = await signInWithGoogle();
-    }
-    if (!activeUser || !activeUser.emailVerified) {
-      setErrorMsg('Please sign in with your Google account to submit a confidential drafting request.');
-      return;
+    let token = await getIdToken();
+    if (!user || !token) {
+      const authRes = await openSignInModal({
+        promptMessage: 'Sign in or create an account to submit your confidential drafting request.',
+      });
+      if (!authRes) {
+        setErrorMsg('Please sign in to submit a confidential drafting request.');
+        return;
+      }
+      token = authRes.token;
     }
 
     setSubmitting(true);
-    const caseRef = generateCaseRef('DOC');
     try {
-      await setDoc(doc(db, 'documentRequests', caseRef), {
-        caseRef,
-        userId: activeUser.uid,
-        documentType: sanitizeString(documentType, FIELD_LIMITS.DOC_TYPE_MAX),
-        title: sanitizeString(title, FIELD_LIMITS.DOC_TITLE_MAX),
-        partyDetails: sanitizeString(partyDetails, FIELD_LIMITS.PARTY_DETAILS_MAX),
-        summary: sanitizeString(summary, FIELD_LIMITS.DESCRIPTION_MAX),
-        supportingFileNames: supportingFiles.slice(0, FIELD_LIMITS.FILE_LIST_MAX),
-        status: 'SUBMITTED',
-        assignedAdvocateName: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const res = await fetch('/api/v1/documents', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          documentType,
+          title,
+          partyDetails,
+          summary,
+          supportingFileNames: supportingFiles.slice(0, FIELD_LIMITS.FILE_LIST_MAX),
+        }),
       });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to submit drafting request.');
+      }
 
-      setSubmittedRef(caseRef);
+      setSubmittedRef(data.caseRef);
       setTitle('');
       setPartyDetails('');
       setSummary('');
       setSupportingFiles([]);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `documentRequests/${caseRef}`);
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to submit request.');
     } finally {
       setSubmitting(false);
     }
@@ -108,7 +113,7 @@ export default function DocumentationPage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
         <div className="lg:col-span-7 flex flex-col justify-center space-y-4">
           <p className="text-xs font-semibold text-slate-500">
-            Professional Drafting & Advocate-Reviewed Documentation
+            Professional Drafting &amp; Advocate-Reviewed Documentation
           </p>
           <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-slate-950">
             Legal Documentation and Drafting Services
@@ -121,7 +126,7 @@ export default function DocumentationPage() {
           <div className="p-4 rounded-lg bg-slate-900 text-slate-200 text-xs flex items-start gap-2.5 max-w-2xl">
             <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
             <span>
-              Quality & Statutory Assurance: LEGAL SHIELD never automatically delivers AI-generated
+              Quality &amp; Statutory Assurance: LEGAL SHIELD never automatically delivers AI-generated
               court pleadings or legal opinions as advocate-approved documents.
             </span>
           </div>
@@ -262,7 +267,7 @@ export default function DocumentationPage() {
 
               <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-slate-800">
-                  Party Details & Jurisdiction *
+                  Party Details &amp; Jurisdiction *
                 </label>
                 <input
                   type="text"
@@ -277,7 +282,7 @@ export default function DocumentationPage() {
 
               <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-slate-800">
-                  Key Facts, Terms & Relief Sought *
+                  Key Facts, Terms &amp; Relief Sought *
                 </label>
                 <textarea
                   rows={4}

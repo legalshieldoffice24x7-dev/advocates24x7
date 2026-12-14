@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   PhoneCall,
@@ -15,18 +15,6 @@ import {
 } from 'lucide-react';
 import { buildWhatsAppDeepLink } from '@/lib/whatsapp-config';
 import {
-  addDoc,
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore';
-import {
   EMERGENCY_ISSUE_TYPES,
   EMERGENCY_STATUSES,
   EmergencyIssueType,
@@ -40,13 +28,11 @@ import {
   isValidIndianMobile,
   sanitizeString,
 } from '@/lib/validation';
-import { OperationType, db, handleFirestoreError } from '@/lib/firebase';
-import { useFirebase } from '@/components/FirebaseProvider';
-import { computeAutomatedDispatch } from '@/lib/automation-engine';
+import { useAuth } from '@/components/AuthProvider';
 
 interface ActivityLogItem {
   id: string;
-  actorRole: 'client' | 'operations';
+  actorRole: 'client' | 'advocate' | 'operations';
   status: string;
   note: string;
   timestampLabel: string;
@@ -55,7 +41,7 @@ interface ActivityLogItem {
 interface CaseMessageItem {
   id: string;
   senderName: string;
-  senderRole: 'client' | 'operations';
+  senderRole: 'client' | 'advocate' | 'operations';
   body: string;
   timestampLabel: string;
 }
@@ -81,6 +67,13 @@ interface SubmittedEmergencyState {
   syncedToCloud: boolean;
 }
 
+function formatTimeLabel(iso?: string): string {
+  const dt = iso ? new Date(iso) : new Date();
+  return Number.isNaN(dt.getTime())
+    ? new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })
+    : dt.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+}
+
 export function EmergencyDesk({
   initialIssue,
   compact = false,
@@ -88,7 +81,7 @@ export function EmergencyDesk({
   initialIssue?: EmergencyIssueType;
   compact?: boolean;
 }) {
-  const { user, authReady, signInWithGoogle } = useFirebase();
+  const { user, authReady, openSignInModal, getIdToken } = useAuth();
 
   const [issueType, setIssueType] = useState<EmergencyIssueType>(
     initialIssue || 'Police Station Assistance'
@@ -114,105 +107,76 @@ export function EmergencyDesk({
   const [newMessage, setNewMessage] = useState('');
   const [sendingMsg, setSendingMsg] = useState(false);
 
-
-
-  // Live sync active Firestore emergency case if signed in and synced
-  useEffect(() => {
-    if (!authReady || !user || !activeCase?.syncedToCloud) return;
-    const caseDocRef = doc(db, 'emergencyCases', activeCase.id);
-    const unsubCase = onSnapshot(
-      caseDocRef,
-      (snap) => {
-        if (snap.exists()) {
-          const d = snap.data();
-          setActiveCase((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  status: (d.status as EmergencyStatus) || prev.status,
-                  callbackRequested: Boolean(d.callbackRequested),
-                  assignedAdvocateName: d.assignedAdvocateName || '',
-                  estimatedResponseWindow: d.estimatedResponseWindow || '',
-                }
-              : prev
+  const syncCaseFromServer = useCallback(
+    async (caseRef: string) => {
+      const token = await getIdToken();
+      if (!token) return;
+      try {
+        const res = await fetch(`/api/v1/cases?caseRef=${encodeURIComponent(caseRef)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const c = data.caseItem;
+        if (!c) return;
+        setActiveCase((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: (c.status as EmergencyStatus) || prev.status,
+                callbackRequested: Boolean(c.callbackRequested),
+                assignedAdvocateName: c.assignedAdvocateName || '',
+                estimatedResponseWindow: c.estimatedResponseWindow || '',
+              }
+            : prev
+        );
+        if (Array.isArray(c.activityLogs)) {
+          setLogs(
+            c.activityLogs.map((l: Record<string, unknown>) => ({
+              id: String(l.id || ''),
+              actorRole: (l.actorRole as ActivityLogItem['actorRole']) || 'client',
+              status: String(l.status || ''),
+              note: String(l.note || ''),
+              timestampLabel: formatTimeLabel(
+                typeof l.createdAt === 'string' ? l.createdAt : undefined
+              ),
+            }))
           );
         }
-      },
-      (err) => handleFirestoreError(err, OperationType.GET, `emergencyCases/${activeCase.id}`)
-    );
+        if (Array.isArray(c.messages)) {
+          setMessages(
+            c.messages.map((m: Record<string, unknown>) => ({
+              id: String(m.id || ''),
+              senderName: String(m.senderName || 'Participant'),
+              senderRole: (m.senderRole as CaseMessageItem['senderRole']) || 'client',
+              body: String(m.body || ''),
+              timestampLabel: formatTimeLabel(
+                typeof m.createdAt === 'string' ? m.createdAt : undefined
+              ),
+            }))
+          );
+        }
+      } catch {
+        // Ignore transient sync error
+      }
+    },
+    [getIdToken]
+  );
 
-    const logsQuery = query(
-      collection(db, 'emergencyCases', activeCase.id, 'activityLogs'),
-      orderBy('createdAt', 'asc'),
-      limit(30)
-    );
-    const unsubLogs = onSnapshot(
-      logsQuery,
-      (snap) => {
-        setLogs(
-          snap.docs.map((d) => {
-            const data = d.data();
-            const ts = data.createdAt?.toDate ? data.createdAt.toDate() : new Date();
-            return {
-              id: d.id,
-              actorRole: data.actorRole,
-              status: data.status,
-              note: data.note,
-              timestampLabel: ts.toLocaleTimeString('en-IN', {
-                hour: '2-digit',
-                minute: '2-digit',
-              }),
-            };
-          })
-        );
-      },
-      (err) =>
-        handleFirestoreError(
-          err,
-          OperationType.LIST,
-          `emergencyCases/${activeCase.id}/activityLogs`
-        )
-    );
-
-    const msgQuery = query(
-      collection(db, 'emergencyCases', activeCase.id, 'messages'),
-      orderBy('createdAt', 'asc'),
-      limit(50)
-    );
-    const unsubMsgs = onSnapshot(
-      msgQuery,
-      (snap) => {
-        setMessages(
-          snap.docs.map((d) => {
-            const data = d.data();
-            const ts = data.createdAt?.toDate ? data.createdAt.toDate() : new Date();
-            return {
-              id: d.id,
-              senderName: data.senderName,
-              senderRole: data.senderRole,
-              body: data.body,
-              timestampLabel: ts.toLocaleTimeString('en-IN', {
-                hour: '2-digit',
-                minute: '2-digit',
-              }),
-            };
-          })
-        );
-      },
-      (err) =>
-        handleFirestoreError(
-          err,
-          OperationType.LIST,
-          `emergencyCases/${activeCase.id}/messages`
-        )
-    );
-
+  useEffect(() => {
+    if (!authReady || !user || !activeCase?.syncedToCloud) return;
+    const initTimer = setTimeout(() => {
+      void syncCaseFromServer(activeCase.caseRef);
+    }, 0);
+    const interval = setInterval(() => {
+      void syncCaseFromServer(activeCase.caseRef);
+    }, 8000);
     return () => {
-      unsubCase();
-      unsubLogs();
-      unsubMsgs();
+      clearTimeout(initTimer);
+      clearInterval(interval);
     };
-  }, [authReady, user, activeCase?.id, activeCase?.syncedToCloud]);
+  }, [authReady, user, activeCase?.caseRef, activeCase?.syncedToCloud, syncCaseFromServer]);
 
   const matchingAdvocates = useMemo(() => {
     const targetCity = (activeCase?.city || city).trim().toLowerCase();
@@ -240,92 +204,46 @@ export function EmergencyDesk({
         setLocating(false);
       },
       () => {
-        setFormError('Location permission declined. You can continue by entering your city and police station manually.');
+        setFormError(
+          'Location permission declined. You can continue by entering your city and police station manually.'
+        );
         setLocating(false);
       },
       { enableHighAccuracy: false, timeout: 8000 }
     );
   };
 
-  const persistEmergencyToCloud = async (
+  const persistEmergencyToServer = async (
     payload: SubmittedEmergencyState,
-    uid: string
+    token: string
   ) => {
-    const docId = payload.caseRef;
-    try {
-      await setDoc(doc(db, 'emergencyCases', docId), {
+    const res = await fetch('/api/v1/cases', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
         caseRef: payload.caseRef,
-        userId: uid,
         issueType: payload.issueType,
-        applicantName: sanitizeString(payload.applicantName, FIELD_LIMITS.NAME_MAX),
-        mobile: sanitizeString(payload.mobile, FIELD_LIMITS.PHONE_MAX),
-        city: sanitizeString(payload.city, FIELD_LIMITS.CITY_MAX),
-        state: sanitizeString(payload.state, FIELD_LIMITS.STATE_MAX),
-        policeStation: sanitizeString(
-          payload.policeStation,
-          FIELD_LIMITS.POLICE_STATION_MAX
-        ),
-        natureOfEmergency: sanitizeString(
-          payload.natureOfEmergency,
-          FIELD_LIMITS.EMERGENCY_NATURE_MAX
-        ),
-        description: sanitizeString(
-          payload.description,
-          FIELD_LIMITS.DESCRIPTION_MAX
-        ),
-        preferredLanguage: sanitizeString(
-          payload.preferredLanguage,
-          FIELD_LIMITS.LANGUAGE_MAX
-        ),
-        locationConsent: payload.locationConsent,
-        locationSummary: sanitizeString(
-          payload.locationSummary,
-          FIELD_LIMITS.LOCATION_SUMMARY_MAX
-        ),
-        status: 'REQUEST RECEIVED',
-        assignedAdvocateId: '',
-        assignedAdvocateName: '',
-        callbackRequested: payload.callbackRequested,
-        estimatedResponseWindow: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      await addDoc(collection(db, 'emergencyCases', docId, 'activityLogs'), {
-        authorId: uid,
-        actorRole: 'client',
-        status: 'REQUEST RECEIVED',
-        note: `Urgent legal request registered for ${payload.issueType} in ${payload.city}, ${payload.state}. Operations team notified.`,
-        createdAt: serverTimestamp(),
-      });
-
-      const triageRec = computeAutomatedDispatch({
-        issueType: payload.issueType,
+        applicantName: payload.applicantName,
+        mobile: payload.mobile,
         city: payload.city,
         state: payload.state,
+        policeStation: payload.policeStation,
+        natureOfEmergency: payload.natureOfEmergency,
+        description: payload.description,
         preferredLanguage: payload.preferredLanguage,
-      });
-
-      const logId = generateCaseRef('AUT');
-      await setDoc(doc(db, 'automationLogs', logId), {
-        logId,
-        ruleName: 'Auto-Match Duty Advocate on Emergency Intake',
-        triggerEvent: 'EMERGENCY_CASE_CREATED',
-        targetCollection: 'emergencyCases',
-        targetDocId: payload.caseRef,
-        status: 'EXECUTED',
-        summary: sanitizeString(
-          `Pre-triage scored ${triageRec.urgencyTier} — matched ${triageRec.recommendedAdvocate.fullName} (${triageRec.matchScore}/100: ${triageRec.matchReasons.join(', ')}).`,
-          FIELD_LIMITS.LOG_NOTE_MAX
-        ),
-        triggeredByUid: uid,
-        createdAt: serverTimestamp(),
-      });
-
-      return true;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `emergencyCases/${docId}`);
+        locationConsent: payload.locationConsent,
+        locationSummary: payload.locationSummary,
+        callbackRequested: payload.callbackRequested,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data?.error || 'Unable to dispatch emergency case.');
     }
+    return data.caseItem;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -378,9 +296,23 @@ export function EmergencyDesk({
     };
 
     try {
-      if (user && user.emailVerified) {
-        await persistEmergencyToCloud(baseState, user.uid);
+      const token = await getIdToken();
+      if (user && token) {
+        const saved = await persistEmergencyToServer(baseState, token);
         setActiveCase({ ...baseState, syncedToCloud: true });
+        if (saved?.activityLogs) {
+          setLogs(
+            saved.activityLogs.map((l: Record<string, unknown>) => ({
+              id: String(l.id || ''),
+              actorRole: (l.actorRole as ActivityLogItem['actorRole']) || 'client',
+              status: String(l.status || ''),
+              note: String(l.note || ''),
+              timestampLabel: formatTimeLabel(
+                typeof l.createdAt === 'string' ? l.createdAt : undefined
+              ),
+            }))
+          );
+        }
       } else {
         setActiveCase(baseState);
         setLogs([
@@ -388,11 +320,8 @@ export function EmergencyDesk({
             id: 'local-1',
             actorRole: 'client',
             status: 'REQUEST RECEIVED',
-            note: `Emergency intake prepared for ${baseState.issueType} in ${baseState.city}. Sign in with Google below to dispatch live to the 24×7 Operations Control Room.`,
-            timestampLabel: new Date().toLocaleTimeString('en-IN', {
-              hour: '2-digit',
-              minute: '2-digit',
-            }),
+            note: `Emergency intake prepared for ${baseState.issueType} in ${baseState.city}. Sign in or create an account below to dispatch live to the 24×7 Operations Control Room.`,
+            timestampLabel: formatTimeLabel(),
           },
         ]);
       }
@@ -407,30 +336,33 @@ export function EmergencyDesk({
 
   const handleSyncGuestCase = async () => {
     if (!activeCase) return;
-    const signedUser = await signInWithGoogle();
-    if (signedUser && signedUser.emailVerified) {
-      await persistEmergencyToCloud(activeCase, signedUser.uid);
+    const authRes = await openSignInModal({
+      promptMessage: `Sign in or create an account to dispatch Case ${activeCase.caseRef} live to our 24×7 Operations Control Room.`,
+    });
+    if (authRes) {
+      await persistEmergencyToServer(activeCase, authRes.token);
       setActiveCase({ ...activeCase, syncedToCloud: true });
+      await syncCaseFromServer(activeCase.caseRef);
     }
   };
 
   const handleRequestCallback = async () => {
     if (!activeCase) return;
-    if (user && activeCase.syncedToCloud) {
-      try {
-        await updateDoc(doc(db, 'emergencyCases', activeCase.id), {
-          callbackRequested: true,
-          updatedAt: serverTimestamp(),
-        });
-        await addDoc(collection(db, 'emergencyCases', activeCase.id, 'activityLogs'), {
-          authorId: user.uid,
-          actorRole: 'client',
-          status: activeCase.status,
-          note: `Client requested an urgent secure callback on ${activeCase.mobile}.`,
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `emergencyCases/${activeCase.id}`);
+    const token = await getIdToken();
+    if (user && token && activeCase.syncedToCloud) {
+      const res = await fetch('/api/v1/cases', {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          caseRef: activeCase.caseRef,
+          action: 'request_callback',
+        }),
+      });
+      if (res.ok) {
+        await syncCaseFromServer(activeCase.caseRef);
       }
     } else {
       setActiveCase({ ...activeCase, callbackRequested: true });
@@ -441,10 +373,7 @@ export function EmergencyDesk({
           actorRole: 'client',
           status: activeCase.status,
           note: `Callback preference recorded for ${activeCase.mobile}. Sign in to transmit to Operations Control Room.`,
-          timestampLabel: new Date().toLocaleTimeString('en-IN', {
-            hour: '2-digit',
-            minute: '2-digit',
-          }),
+          timestampLabel: formatTimeLabel(),
         },
       ]);
     }
@@ -457,17 +386,24 @@ export function EmergencyDesk({
     setSendingMsg(true);
 
     try {
-      if (user && activeCase.syncedToCloud) {
-        await addDoc(collection(db, 'emergencyCases', activeCase.id, 'messages'), {
-          senderId: user.uid,
-          senderName: sanitizeString(
-            user.displayName || activeCase.applicantName,
-            FIELD_LIMITS.NAME_MAX
-          ),
-          senderRole: 'client',
-          body: text,
-          createdAt: serverTimestamp(),
+      const token = await getIdToken();
+      if (user && token && activeCase.syncedToCloud) {
+        const res = await fetch('/api/v1/cases', {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            caseRef: activeCase.caseRef,
+            action: 'add_message',
+            senderName: user.displayName || activeCase.applicantName,
+            body: text,
+          }),
         });
+        if (res.ok) {
+          await syncCaseFromServer(activeCase.caseRef);
+        }
       } else {
         setMessages((prev) => [
           ...prev,
@@ -476,20 +412,11 @@ export function EmergencyDesk({
             senderName: activeCase.applicantName,
             senderRole: 'client',
             body: text,
-            timestampLabel: new Date().toLocaleTimeString('en-IN', {
-              hour: '2-digit',
-              minute: '2-digit',
-            }),
+            timestampLabel: formatTimeLabel(),
           },
         ]);
       }
       setNewMessage('');
-    } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.WRITE,
-        `emergencyCases/${activeCase.id}/messages`
-      );
     } finally {
       setSendingMsg(false);
     }
@@ -518,7 +445,10 @@ export function EmergencyDesk({
               {activeCase.assignedAdvocateName && (
                 <>
                   {' '}
-                  · Assigned: <span className="font-semibold text-slate-900">{activeCase.assignedAdvocateName}</span>
+                  · Assigned:{' '}
+                  <span className="font-semibold text-slate-900">
+                    {activeCase.assignedAdvocateName}
+                  </span>
                 </>
               )}
             </p>
@@ -590,16 +520,16 @@ export function EmergencyDesk({
           </p>
         </div>
 
-        {/* Cloud Sync prompt if guest */}
+        {/* Dispatch prompt if guest */}
         {!activeCase.syncedToCloud && (
           <div className="p-4 rounded-lg bg-slate-900 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
               <p className="text-sm font-semibold">
-                Dispatch Live to Operations Control Room & Save to Your Case Portal
+                Dispatch Live to Operations Control Room &amp; Save to Your Case Portal
               </p>
               <p className="text-xs text-slate-300">
-                Sign in securely with Google to transmit this case ID ({activeCase.caseRef}) to our
-                24×7 Operations Control Room for live advocate assignment and encrypted messaging.
+                Sign in or create an account to transmit this case ID ({activeCase.caseRef}) to
+                our 24×7 Operations Control Room for live advocate assignment and encrypted messaging.
               </p>
             </div>
             <button
@@ -607,16 +537,14 @@ export function EmergencyDesk({
               onClick={handleSyncGuestCase}
               className="px-4 py-2.5 bg-white text-slate-950 text-xs font-semibold rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
             >
-              Sign in & Dispatch Live
+              Sign in &amp; Dispatch Live
             </button>
           </div>
         )}
 
         {/* 6-Stage Status Progress */}
         <div className="space-y-3">
-          <h4 className="text-sm font-semibold text-slate-900">
-            Live Case Progression
-          </h4>
+          <h4 className="text-sm font-semibold text-slate-900">Live Case Progression</h4>
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
             {EMERGENCY_STATUSES.map((st, idx) => {
               const reached = idx <= currentStepIdx;
@@ -647,7 +575,7 @@ export function EmergencyDesk({
         {/* Available Advocates Matching Jurisdiction */}
         <div className="space-y-3">
           <h4 className="text-sm font-semibold text-slate-900">
-            Available Advocates Matching Location & Jurisdiction
+            Available Advocates Matching Location &amp; Jurisdiction
           </h4>
           {matchingAdvocates.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -669,7 +597,7 @@ export function EmergencyDesk({
                     {adv.city}, {adv.state} · {adv.languages.join(', ')}
                   </p>
                   <p className="text-xs font-medium text-emerald-800">
-                    On Duty · Phone & Video Available
+                    On Duty · Phone &amp; Video Available
                   </p>
                 </div>
               ))}
@@ -819,9 +747,7 @@ export function EmergencyDesk({
 
         <div className={`grid grid-cols-1 ${compact ? 'md:grid-cols-2' : 'md:grid-cols-3'} gap-4`}>
           <div className="space-y-1.5">
-            <label className="block text-xs font-semibold text-slate-800">
-              Full Name *
-            </label>
+            <label className="block text-xs font-semibold text-slate-800">Full Name *</label>
             <input
               type="text"
               required
@@ -866,9 +792,7 @@ export function EmergencyDesk({
           </div>
 
           <div className="space-y-1.5">
-            <label className="block text-xs font-semibold text-slate-800">
-              Current City *
-            </label>
+            <label className="block text-xs font-semibold text-slate-800">Current City *</label>
             <input
               type="text"
               required
@@ -881,9 +805,7 @@ export function EmergencyDesk({
           </div>
 
           <div className="space-y-1.5">
-            <label className="block text-xs font-semibold text-slate-800">
-              State / UT *
-            </label>
+            <label className="block text-xs font-semibold text-slate-800">State / UT *</label>
             <select
               value={stateName}
               onChange={(e) => setStateName(e.target.value)}

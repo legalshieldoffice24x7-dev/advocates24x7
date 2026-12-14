@@ -11,10 +11,8 @@ import {
   BookmarkCheck,
   AlertCircle,
 } from 'lucide-react';
-import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
-import { OperationType, db, handleFirestoreError } from '@/lib/firebase';
-import { useFirebase } from '@/components/FirebaseProvider';
-import { FIELD_LIMITS, sanitizeString } from '@/lib/validation';
+import { useAuth } from '@/components/AuthProvider';
+import { FIELD_LIMITS } from '@/lib/validation';
 
 interface AiProvision {
   provision: string;
@@ -49,7 +47,7 @@ const EXAMPLE_PROMPTS = [
 ];
 
 export function LegalAiAssistant() {
-  const { user, signInWithGoogle } = useFirebase();
+  const { user, openSignInModal, getIdToken } = useAuth();
   const [queryText, setQueryText] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -97,29 +95,40 @@ export function LegalAiAssistant() {
 
   const handleSaveEnquiry = async () => {
     if (!result) return;
-    let activeUser = user;
-    if (!activeUser) {
-      activeUser = await signInWithGoogle();
+    let token = await getIdToken();
+    if (!user || !token) {
+      const authRes = await openSignInModal({
+        promptMessage: 'Sign in or create an account to save this Legal Shield AI brief to your Case Portal.',
+      });
+      if (!authRes) return;
+      token = authRes.token;
     }
-    if (!activeUser || !activeUser.emailVerified) return;
 
     setSaving(true);
+    setErrorMsg(null);
     try {
-      await addDoc(collection(db, 'aiEnquiries'), {
-        caseEnquiryId: sanitizeString(result.caseEnquiryId, FIELD_LIMITS.CASE_REF_MAX),
-        userId: activeUser.uid,
-        userQuery: sanitizeString(
-          history.find((h) => h.role === 'user')?.text || 'Legal Shield AI query',
-          FIELD_LIMITS.AI_QUERY_MAX
-        ),
-        legalCategory: sanitizeString(result.legalCategory, 120),
-        urgency: result.urgency,
-        summary: sanitizeString(result.generalInformation, FIELD_LIMITS.AI_SUMMARY_MAX),
-        createdAt: serverTimestamp(),
+      const res = await fetch('/api/v1/ai-enquiries', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          caseEnquiryId: result.caseEnquiryId,
+          userQuery:
+            history.find((h) => h.role === 'user')?.text || 'Legal Shield AI query',
+          legalCategory: result.legalCategory,
+          urgency: result.urgency,
+          summary: result.generalInformation,
+        }),
       });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to save enquiry.');
+      }
       setSavedToPortal(true);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'aiEnquiries');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to save AI enquiry.');
     } finally {
       setSaving(false);
     }

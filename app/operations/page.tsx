@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ShieldAlert,
   LogIn,
@@ -18,26 +18,7 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { buildWhatsAppDeepLink } from '@/lib/whatsapp-config';
-import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore';
-import {
-  ADMIN_OPERATIONS_EMAIL,
-  OperationType,
-  db,
-  handleFirestoreError,
-} from '@/lib/firebase';
-import { useFirebase } from '@/components/FirebaseProvider';
+import { ADMIN_OPERATIONS_EMAIL, useAuth } from '@/components/AuthProvider';
 import { RolePortalNav } from '@/components/RolePortalNav';
 import { EMERGENCY_STATUSES, EmergencyStatus } from '@/lib/legal-data';
 import {
@@ -45,20 +26,9 @@ import {
   ADVOCATE_ENROLMENT_STATUSES,
   AdvocateEnrolmentStatus,
 } from '@/lib/advocates-data';
-import {
-  DEFAULT_AUTOMATION_RULES,
-  computeAutomatedDispatch,
-} from '@/lib/automation-engine';
-import {
-  FIELD_LIMITS,
-  USER_ROLES,
-  UserRole,
-  generateCaseRef,
-  sanitizeString,
-} from '@/lib/validation';
+import { USER_ROLES, UserRole } from '@/lib/validation';
 import {
   CheckInStatus,
-  DEFAULT_EVENT_SESSIONS,
   EVENT_SESSION_CATEGORIES,
   EventSessionCategory,
   EventSessionItem,
@@ -73,7 +43,6 @@ import {
   AcademySessionFormat,
   AcademySessionItem,
   AcademySessionStatus,
-  DEFAULT_ACADEMY_SESSIONS,
 } from '@/lib/academy-data';
 
 interface OpsAdvocateEnrolment {
@@ -214,8 +183,8 @@ const DOC_STATUSES = [
 ];
 
 export default function OperationsControlRoomPage() {
-  const { user, authReady, isAdmin, isCoordinator, signInWithGoogle, getIdToken } =
-    useFirebase();
+  const { user, authReady, isAdmin, isCoordinator, openSignInModal, getIdToken } =
+    useAuth();
 
   const [activeTab, setActiveTab] = useState<
     'emergency' | 'orders' | 'advocates' | 'sessions' | 'academy' | 'rbac' | 'automation'
@@ -289,361 +258,219 @@ export default function OperationsControlRoomPage() {
   const [acadCurriculumNotes, setAcadCurriculumNotes] = useState('');
   const [acadStatusMsg, setAcadStatusMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!authReady || !user || !isCoordinator) return;
+  const fetchOperationsData = useCallback(async () => {
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/operations', {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    if (!res.ok) return;
+    const data = await res.json();
 
-    const unsubCases = onSnapshot(
-      query(collection(db, 'emergencyCases'), orderBy('createdAt', 'desc'), limit(50)),
-      (snap) => {
-        const rows: OpsEmergencyCase[] = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            caseRef: data.caseRef,
-            issueType: data.issueType,
-            applicantName: data.applicantName,
-            mobile: data.mobile,
-            city: data.city,
-            state: data.state,
-            policeStation: data.policeStation || '',
-            natureOfEmergency: data.natureOfEmergency,
-            description: data.description,
-            preferredLanguage: data.preferredLanguage,
-            locationConsent: Boolean(data.locationConsent),
-            locationSummary: data.locationSummary || '',
-            status: data.status as EmergencyStatus,
-            assignedAdvocateId: data.assignedAdvocateId || '',
-            assignedAdvocateName: data.assignedAdvocateName || '',
-            estimatedResponseWindow: data.estimatedResponseWindow || '',
-            callbackRequested: Boolean(data.callbackRequested),
-          };
-        });
-        setCases(rows);
-        if (rows.length > 0 && !selectedCaseId) {
-          setSelectedCaseId(rows[0].id);
-          setNewStatus(rows[0].status);
-        }
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'emergencyCases')
+    const rows: OpsEmergencyCase[] = (data.cases || []).map((c: Record<string, unknown>) => ({
+      id: String(c.caseRef || c.id),
+      caseRef: String(c.caseRef || c.id),
+      issueType: String(c.issueType || ''),
+      applicantName: String(c.applicantName || ''),
+      mobile: String(c.mobile || ''),
+      city: String(c.city || ''),
+      state: String(c.state || ''),
+      policeStation: String(c.policeStation || ''),
+      natureOfEmergency: String(c.natureOfEmergency || ''),
+      description: String(c.description || ''),
+      preferredLanguage: String(c.preferredLanguage || 'English'),
+      locationConsent: Boolean(c.locationConsent),
+      locationSummary: String(c.locationSummary || ''),
+      status: c.status as EmergencyStatus,
+      assignedAdvocateId: String(c.assignedAdvocateId || ''),
+      assignedAdvocateName: String(c.assignedAdvocateName || ''),
+      estimatedResponseWindow: String(c.estimatedResponseWindow || ''),
+      callbackRequested: Boolean(c.callbackRequested),
+    }));
+    setCases(rows);
+    setSelectedCaseId((prev) => {
+      if (prev) return prev;
+      if (rows.length > 0) {
+        setNewStatus(rows[0].status);
+        return rows[0].id;
+      }
+      return null;
+    });
+
+    if (data.advocateStatuses && typeof data.advocateStatuses === 'object') {
+      const map: Record<string, { availableNow: boolean; locationConsent: boolean }> = {};
+      Object.entries(
+        data.advocateStatuses as Record<string, Record<string, unknown>>
+      ).forEach(([id, val]) => {
+        map[id] = {
+          availableNow: Boolean(val?.availableNow),
+          locationConsent: Boolean(val?.locationConsent),
+        };
+      });
+      setAdvocateOverrides(map);
+    }
+
+    setEnrolments(
+      (data.enrolments || []).map((e: Record<string, unknown>) => ({
+        id: String(e.enrolmentRef || e.id),
+        userId: String(e.userId || ''),
+        enrolmentRef: String(e.enrolmentRef || e.id),
+        fullName: String(e.fullName || ''),
+        barCouncilId: String(e.barCouncilId || ''),
+        stateBarCouncil: String(e.stateBarCouncil || ''),
+        city: String(e.city || ''),
+        state: String(e.state || ''),
+        practiceAreas: Array.isArray(e.practiceAreas) ? e.practiceAreas.map(String) : [],
+        availableForEmergency24x7: Boolean(e.availableForEmergency24x7),
+        status: e.status as AdvocateEnrolmentStatus,
+        verificationNotes: String(e.verificationNotes || ''),
+      }))
     );
 
-    const unsubAdv = onSnapshot(
-      query(collection(db, 'advocateStatuses'), limit(30)),
-      (snap) => {
-        const map: Record<string, { availableNow: boolean; locationConsent: boolean }> = {};
-        snap.docs.forEach((d) => {
-          const data = d.data();
-          map[d.id] = {
-            availableNow: Boolean(data.availableNow),
-            locationConsent: Boolean(data.locationConsent),
-          };
-        });
-        setAdvocateOverrides(map);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'advocateStatuses')
+    setConsultations(
+      (data.consultations || []).map((c: Record<string, unknown>) => ({
+        id: String(c.caseRef || c.id),
+        caseRef: String(c.caseRef || c.id),
+        advocateName: String(c.advocateName || ''),
+        legalProblem: String(c.legalProblem || ''),
+        city: String(c.city || ''),
+        consultationMode: String(c.consultationMode || ''),
+        slotDate: String(c.slotDate || ''),
+        slotTime: String(c.slotTime || ''),
+        feeAmount: Number(c.feeAmount || 0),
+        status: String(c.status || ''),
+      }))
     );
 
-    const unsubEnrol = onSnapshot(
-      query(collection(db, 'advocateEnrolments'), orderBy('createdAt', 'desc'), limit(30)),
-      (snap) => {
-        setEnrolments(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              userId: data.userId,
-              enrolmentRef: data.enrolmentRef,
-              fullName: data.fullName,
-              barCouncilId: data.barCouncilId,
-              stateBarCouncil: data.stateBarCouncil,
-              city: data.city,
-              state: data.state,
-              practiceAreas: Array.isArray(data.practiceAreas) ? data.practiceAreas : [],
-              availableForEmergency24x7: Boolean(data.availableForEmergency24x7),
-              status: data.status as AdvocateEnrolmentStatus,
-              verificationNotes: data.verificationNotes || '',
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'advocateEnrolments')
+    setDocRequests(
+      (data.docRequests || []).map((d: Record<string, unknown>) => ({
+        id: String(d.caseRef || d.id),
+        caseRef: String(d.caseRef || d.id),
+        documentType: String(d.documentType || ''),
+        title: String(d.title || ''),
+        partyDetails: String(d.partyDetails || ''),
+        status: String(d.status || ''),
+        assignedAdvocateId: String(d.assignedAdvocateId || ''),
+        assignedAdvocateName: String(d.assignedAdvocateName || ''),
+      }))
     );
 
-    const unsubCons = onSnapshot(
-      query(collection(db, 'consultations'), orderBy('createdAt', 'desc'), limit(30)),
-      (snap) => {
-        setConsultations(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              caseRef: data.caseRef,
-              advocateName: data.advocateName,
-              legalProblem: data.legalProblem,
-              city: data.city,
-              consultationMode: data.consultationMode,
-              slotDate: data.slotDate,
-              slotTime: data.slotTime,
-              feeAmount: Number(data.feeAmount || 0),
-              status: data.status,
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'consultations')
+    setAutomationRules(
+      (data.automationRules || []).map((r: Record<string, unknown>) => ({
+        id: String(r.ruleId || r.id),
+        ruleId: String(r.ruleId || r.id),
+        name: String(r.name || ''),
+        triggerEvent: String(r.triggerEvent || ''),
+        actionSummary: String(r.actionSummary || ''),
+        enabled: Boolean(r.enabled),
+        priorityOrder: Number(r.priorityOrder || 1),
+        executionCount: Number(r.executionCount || 0),
+      }))
     );
 
-    const unsubDocs = onSnapshot(
-      query(collection(db, 'documentRequests'), orderBy('createdAt', 'desc'), limit(30)),
-      (snap) => {
-        setDocRequests(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              caseRef: data.caseRef,
-              documentType: data.documentType,
-              title: data.title,
-              partyDetails: data.partyDetails,
-              status: data.status,
-              assignedAdvocateId: data.assignedAdvocateId || '',
-              assignedAdvocateName: data.assignedAdvocateName || '',
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'documentRequests')
-    );
-
-    const unsubRules = onSnapshot(
-      query(collection(db, 'automationRules'), orderBy('priorityOrder', 'asc'), limit(20)),
-      (snap) => {
-        setAutomationRules(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              ruleId: data.ruleId,
-              name: data.name,
-              triggerEvent: data.triggerEvent,
-              actionSummary: data.actionSummary,
-              enabled: Boolean(data.enabled),
-              priorityOrder: Number(data.priorityOrder || 1),
-              executionCount: Number(data.executionCount || 0),
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'automationRules')
-    );
-
-    const unsubLogs = onSnapshot(
-      query(collection(db, 'automationLogs'), orderBy('createdAt', 'desc'), limit(30)),
-      (snap) => {
-        setAutomationLogs(
-          snap.docs.map((d) => {
-            const data = d.data();
-            const ts = data.createdAt?.toDate ? data.createdAt.toDate() : new Date();
-            return {
-              id: d.id,
-              logId: data.logId,
-              ruleName: data.ruleName,
-              triggerEvent: data.triggerEvent,
-              targetCollection: data.targetCollection,
-              targetDocId: data.targetDocId,
-              status: data.status,
-              summary: data.summary,
-              createdLabel: ts.toLocaleTimeString('en-IN', {
-                hour: '2-digit',
-                minute: '2-digit',
-              }),
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'automationLogs')
-    );
-
-    let unsubUsers = () => {};
-    let unsubWebhooks = () => {};
-
-    if (isAdmin) {
-      unsubUsers = onSnapshot(
-        query(collection(db, 'users'), limit(50)),
-        (snap) => {
-          const rows: OpsUserRow[] = snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              uid: data.uid || d.id,
-              displayName: data.displayName || 'User',
-              email: data.email || '',
-              role: (data.role as UserRole) || 'client',
-              linkedAdvocateId: data.linkedAdvocateId || ADVOCATES[0].id,
-            };
-          });
-          setUsersList(rows);
-          setRoleDrafts((prev) => {
-            const next = { ...prev };
-            rows.forEach((r) => {
-              if (!next[r.uid]) {
-                next[r.uid] = {
-                  role: r.role,
-                  linkedAdvocateId: r.linkedAdvocateId || ADVOCATES[0].id,
-                };
-              }
-            });
-            return next;
-          });
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'users')
-      );
-
-      unsubWebhooks = onSnapshot(
-        query(collection(db, 'apiWebhooks'), limit(20)),
-        (snap) => {
-          setWebhooks(
-            snap.docs.map((d) => {
-              const data = d.data();
-              return {
-                id: d.id,
-                webhookId: data.webhookId,
-                name: data.name,
-                targetUrl: data.targetUrl,
-                events: Array.isArray(data.events) ? data.events : [],
-                enabled: Boolean(data.enabled),
-                lastStatus: data.lastStatus || 'Idle',
-              };
+    setAutomationLogs(
+      (data.automationLogs || []).map((l: Record<string, unknown>) => ({
+        id: String(l.logId || l.id),
+        logId: String(l.logId || l.id),
+        ruleName: String(l.ruleName || ''),
+        triggerEvent: String(l.triggerEvent || ''),
+        targetCollection: String(l.targetCollection || ''),
+        targetDocId: String(l.targetDocId || ''),
+        status: String(l.status || ''),
+        summary: String(l.summary || ''),
+        createdLabel: l.createdAt
+          ? new Date(String(l.createdAt)).toLocaleTimeString('en-IN', {
+              hour: '2-digit',
+              minute: '2-digit',
             })
-          );
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'apiWebhooks')
+          : '',
+      }))
+    );
+
+    if (Array.isArray(data.users)) {
+      const userRows: OpsUserRow[] = data.users.map((u: Record<string, unknown>) => ({
+        uid: String(u.uid || ''),
+        displayName: String(u.displayName || 'User'),
+        email: String(u.email || ''),
+        role: (u.role as UserRole) || 'client',
+        linkedAdvocateId: String(u.linkedAdvocateId || ADVOCATES[0].id),
+      }));
+      setUsersList(userRows);
+      setRoleDrafts((prev) => {
+        const next = { ...prev };
+        userRows.forEach((r) => {
+          if (!next[r.uid]) {
+            next[r.uid] = {
+              role: r.role,
+              linkedAdvocateId: r.linkedAdvocateId || ADVOCATES[0].id,
+            };
+          }
+        });
+        return next;
+      });
+    }
+
+    if (Array.isArray(data.webhooks)) {
+      setWebhooks(
+        data.webhooks.map((w: Record<string, unknown>) => ({
+          id: String(w.webhookId || w.id),
+          webhookId: String(w.webhookId || w.id),
+          name: String(w.name || ''),
+          targetUrl: String(w.targetUrl || ''),
+          events: Array.isArray(w.events) ? w.events.map(String) : [],
+          enabled: Boolean(w.enabled),
+          lastStatus: String(w.lastStatus || 'Idle'),
+        }))
       );
     }
 
-    const unsubSessions = onSnapshot(
-      query(collection(db, 'eventSessions'), limit(30)),
-      (snap) => {
-        setEventSessions(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              sessionId: String(data.sessionId || d.id),
-              title: String(data.title || 'Legal Shield Session'),
-              category: data.category as EventSessionCategory,
-              description: String(data.description || ''),
-              hostName: String(data.hostName || ''),
-              city: String(data.city || ''),
-              mode: (data.mode as EventSessionItem['mode']) || 'Online Live Session',
-              scheduledDate: String(data.scheduledDate || ''),
-              scheduledTime: String(data.scheduledTime || ''),
-              durationMinutes: Number(data.durationMinutes || 30),
-              capacity: Number(data.capacity || 150),
-              status: (data.status as EventSessionStatus) || 'UPCOMING',
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'eventSessions')
+    setEventSessions((data.eventSessions || []) as EventSessionItem[]);
+    setSessionRegistrations(
+      (data.sessionRegistrations || []).map((r: Record<string, unknown>) => ({
+        id: String(r.registrationRef || r.id),
+        registrationRef: String(r.registrationRef || r.id),
+        sessionId: String(r.sessionId || ''),
+        sessionTitle: String(r.sessionTitle || ''),
+        attendeeName: String(r.attendeeName || ''),
+        attendeeEmail: String(r.attendeeEmail || ''),
+        attendeeRole: (r.attendeeRole as UserRole) || 'client',
+        attendanceMode: r.attendanceMode === 'In-Person' ? 'In-Person' : 'Online',
+        portalIntent: (r.portalIntent as PortalIntent) || 'Client Portal',
+        checkInStatus: (r.checkInStatus as CheckInStatus) || 'REGISTERED',
+      }))
     );
 
-    const unsubSessionRegs = onSnapshot(
-      query(collection(db, 'sessionRegistrations'), orderBy('createdAt', 'desc'), limit(40)),
-      (snap) => {
-        setSessionRegistrations(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              registrationRef: String(data.registrationRef || d.id),
-              sessionId: String(data.sessionId || ''),
-              sessionTitle: String(data.sessionTitle || ''),
-              attendeeName: String(data.attendeeName || ''),
-              attendeeEmail: String(data.attendeeEmail || ''),
-              attendeeRole: (data.attendeeRole as UserRole) || 'client',
-              attendanceMode:
-                data.attendanceMode === 'In-Person' ? ('In-Person' as const) : ('Online' as const),
-              portalIntent: (data.portalIntent as PortalIntent) || 'Client Portal',
-              checkInStatus: (data.checkInStatus as CheckInStatus) || 'REGISTERED',
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'sessionRegistrations')
+    setAcademySessions((data.academySessions || []) as AcademySessionItem[]);
+    setAcademyEnrollments(
+      (data.academyEnrollments || []).map((e: Record<string, unknown>) => ({
+        id: String(e.enrollmentRef || e.id),
+        enrollmentRef: String(e.enrollmentRef || e.id),
+        sessionId: String(e.sessionId || ''),
+        sessionTitle: String(e.sessionTitle || ''),
+        advocateName: String(e.advocateName || ''),
+        advocateEmail: String(e.advocateEmail || ''),
+        barCouncilId: String(e.barCouncilId || ''),
+        stateBarCouncil: String(e.stateBarCouncil || ''),
+        practiceCity: String(e.practiceCity || ''),
+        attendanceMode:
+          e.attendanceMode === 'Offline Classroom' ? 'Offline Classroom' : 'Online Live',
+        status: (e.status as AcademyEnrollmentStatus) || 'ENROLLED',
+      }))
     );
+  }, [getIdToken]);
 
-    const unsubAcademySessions = onSnapshot(
-      query(collection(db, 'academySessions'), limit(30)),
-      (snap) => {
-        setAcademySessions(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              sessionId: String(data.sessionId || d.id),
-              title: String(data.title || 'Advocates Academy Session'),
-              facultyName: String(data.facultyName || ''),
-              facultyTitle: String(data.facultyTitle || ''),
-              facultyTier:
-                (data.facultyTier as AcademyFacultyTier) || 'Ex-Judicial Officer',
-              practiceFocus: String(data.practiceFocus || ''),
-              format: (data.format as AcademySessionFormat) || 'Online Live',
-              cityVenue: String(data.cityVenue || ''),
-              scheduledDate: String(data.scheduledDate || ''),
-              scheduledTime: String(data.scheduledTime || ''),
-              durationMinutes: Number(data.durationMinutes || 90),
-              seatCapacity: Number(data.seatCapacity || 100),
-              curriculumNotes: String(data.curriculumNotes || ''),
-              status: (data.status as AcademySessionStatus) || 'OPEN',
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'academySessions')
-    );
-
-    const unsubAcademyEnrollments = onSnapshot(
-      query(collection(db, 'academyEnrollments'), orderBy('createdAt', 'desc'), limit(40)),
-      (snap) => {
-        setAcademyEnrollments(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              enrollmentRef: String(data.enrollmentRef || d.id),
-              sessionId: String(data.sessionId || ''),
-              sessionTitle: String(data.sessionTitle || ''),
-              advocateName: String(data.advocateName || ''),
-              advocateEmail: String(data.advocateEmail || ''),
-              barCouncilId: String(data.barCouncilId || ''),
-              stateBarCouncil: String(data.stateBarCouncil || ''),
-              practiceCity: String(data.practiceCity || ''),
-              attendanceMode:
-                data.attendanceMode === 'Offline Classroom'
-                  ? ('Offline Classroom' as const)
-                  : ('Online Live' as const),
-              status: (data.status as AcademyEnrollmentStatus) || 'ENROLLED',
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'academyEnrollments')
-    );
-
+  useEffect(() => {
+    if (!authReady || !user || !isCoordinator) return;
+    const initTimer = setTimeout(() => {
+      void fetchOperationsData();
+    }, 0);
+    const timer = setInterval(fetchOperationsData, 10000);
     return () => {
-      unsubCases();
-      unsubAdv();
-      unsubEnrol();
-      unsubCons();
-      unsubDocs();
-      unsubRules();
-      unsubLogs();
-      unsubUsers();
-      unsubWebhooks();
-      unsubSessions();
-      unsubSessionRegs();
-      unsubAcademySessions();
-      unsubAcademyEnrollments();
+      clearTimeout(initTimer);
+      clearInterval(timer);
     };
-  }, [authReady, user, isCoordinator, isAdmin, selectedCaseId]);
+  }, [authReady, user, isCoordinator, fetchOperationsData]);
 
   const filteredCases = useMemo(() => {
     return cases.filter((c) => {
@@ -662,73 +489,35 @@ export default function OperationsControlRoomPage() {
     [cases, selectedCaseId]
   );
 
-  const recordAutomationAudit = async (params: {
-    ruleName: string;
-    triggerEvent: string;
-    targetCollection: string;
-    targetDocId: string;
-    summary: string;
-  }) => {
-    if (!user) return;
-    const logId = generateCaseRef('AUT');
-    await setDoc(doc(db, 'automationLogs', logId), {
-      logId,
-      ruleName: sanitizeString(params.ruleName, FIELD_LIMITS.RULE_NAME_MAX),
-      triggerEvent: sanitizeString(params.triggerEvent, 80),
-      targetCollection: sanitizeString(params.targetCollection, 64),
-      targetDocId: sanitizeString(params.targetDocId, 128),
-      status: 'EXECUTED',
-      summary: sanitizeString(params.summary, FIELD_LIMITS.LOG_NOTE_MAX),
-      triggeredByUid: user.uid,
-      createdAt: serverTimestamp(),
-    });
-  };
-
   const handleAutoDispatchSingle = async (targetCase: OpsEmergencyCase) => {
     if (!user) return;
     setUpdating(true);
     setAutomationFeedback(null);
     try {
-      const rec = computeAutomatedDispatch({
-        issueType: targetCase.issueType,
-        city: targetCase.city,
-        state: targetCase.state,
-        preferredLanguage: targetCase.preferredLanguage,
-        liveOverrides: advocateOverrides,
+      const token = await getIdToken();
+      if (!token) return;
+      const res = await fetch('/api/v1/automation/dispatch', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          issueType: targetCase.issueType,
+          city: targetCase.city,
+          state: targetCase.state,
+          preferredLanguage: targetCase.preferredLanguage,
+          caseRef: targetCase.caseRef,
+          apply: true,
+        }),
       });
-
-      await updateDoc(doc(db, 'emergencyCases', targetCase.id), {
-        status: rec.suggestedStatus,
-        assignedAdvocateId: rec.recommendedAdvocate.id,
-        assignedAdvocateName: rec.recommendedAdvocate.fullName,
-        estimatedResponseWindow: rec.estimatedResponseWindow,
-        updatedAt: serverTimestamp(),
-      });
-
-      await addDoc(collection(db, 'emergencyCases', targetCase.id, 'activityLogs'), {
-        authorId: user.uid,
-        actorRole: 'operations',
-        status: rec.suggestedStatus,
-        note: sanitizeString(
-          `Automated Dispatch assigned ${rec.recommendedAdvocate.fullName} (Score ${rec.matchScore}/100 · ${rec.matchReasons.join(', ')}).`,
-          FIELD_LIMITS.LOG_NOTE_MAX
-        ),
-        createdAt: serverTimestamp(),
-      });
-
-      await recordAutomationAudit({
-        ruleName: 'Auto-Match Duty Advocate on Emergency Intake',
-        triggerEvent: 'EMERGENCY_CASE_CREATED',
-        targetCollection: 'emergencyCases',
-        targetDocId: targetCase.caseRef,
-        summary: `Assigned ${rec.recommendedAdvocate.fullName} (${rec.matchScore}/100) with SLA ${rec.estimatedResponseWindow}.`,
-      });
-
-      setAutomationFeedback(
-        `Auto-dispatched ${targetCase.caseRef} to ${rec.recommendedAdvocate.fullName} (${rec.matchScore}/100 match).`
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `emergencyCases/${targetCase.id}`);
+      const data = await res.json();
+      if (res.ok && data.recommendation) {
+        setAutomationFeedback(
+          `Auto-dispatched ${targetCase.caseRef} to ${data.recommendation.advocateName} (${data.recommendation.matchScore}/100 match).`
+        );
+        await fetchOperationsData();
+      }
     } finally {
       setUpdating(false);
     }
@@ -741,44 +530,60 @@ export default function OperationsControlRoomPage() {
       return;
     }
     setUpdating(true);
-    for (const c of openCases.slice(0, 10)) {
-      await handleAutoDispatchSingle(c);
+    const token = await getIdToken();
+    if (!token) {
+      setUpdating(false);
+      return;
     }
+    for (const c of openCases.slice(0, 10)) {
+      await fetch('/api/v1/automation/dispatch', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          issueType: c.issueType,
+          city: c.city,
+          state: c.state,
+          preferredLanguage: c.preferredLanguage,
+          caseRef: c.caseRef,
+          apply: true,
+        }),
+      });
+    }
+    await fetchOperationsData();
     setUpdating(false);
-    setAutomationFeedback(`Auto-dispatch sweep completed for ${Math.min(openCases.length, 10)} open case(s).`);
+    setAutomationFeedback(
+      `Auto-dispatch sweep completed for ${Math.min(openCases.length, 10)} open case(s).`
+    );
   };
 
   const handleDispatchUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !selectedCase) return;
     setUpdating(true);
-
-    const chosenAdv = ADVOCATES.find((a) => a.id === assignAdvocateId);
     try {
-      await updateDoc(doc(db, 'emergencyCases', selectedCase.id), {
-        status: newStatus,
-        assignedAdvocateId: chosenAdv ? chosenAdv.id : '',
-        assignedAdvocateName: chosenAdv ? chosenAdv.fullName : '',
-        estimatedResponseWindow: sanitizeString(responseWindow, 80),
-        updatedAt: serverTimestamp(),
+      const token = await getIdToken();
+      if (!token) return;
+      const res = await fetch('/api/v1/cases', {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          caseRef: selectedCase.caseRef,
+          status: newStatus,
+          assignedAdvocateId: assignAdvocateId,
+          estimatedResponseWindow: responseWindow,
+          note: opsNote.trim(),
+        }),
       });
-
-      await addDoc(collection(db, 'emergencyCases', selectedCase.id, 'activityLogs'), {
-        authorId: user.uid,
-        actorRole: 'operations',
-        status: newStatus,
-        note: sanitizeString(
-          opsNote.trim() ||
-            `Operations updated status to ${newStatus}${
-              chosenAdv ? ` and assigned ${chosenAdv.fullName}` : ''
-            }.`,
-          FIELD_LIMITS.LOG_NOTE_MAX
-        ),
-        createdAt: serverTimestamp(),
-      });
-      setOpsNote('');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `emergencyCases/${selectedCase.id}`);
+      if (res.ok) {
+        setOpsNote('');
+        await fetchOperationsData();
+      }
     } finally {
       setUpdating(false);
     }
@@ -787,21 +592,24 @@ export default function OperationsControlRoomPage() {
   const handleSendOpsMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !selectedCase || !opsMessageText.trim()) return;
-    try {
-      await addDoc(collection(db, 'emergencyCases', selectedCase.id, 'messages'), {
-        senderId: user.uid,
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/cases', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        caseRef: selectedCase.caseRef,
+        action: 'add_message',
         senderName: 'LEGAL SHIELD 24×7 Control Room',
-        senderRole: 'operations',
-        body: sanitizeString(opsMessageText, FIELD_LIMITS.MESSAGE_BODY_MAX),
-        createdAt: serverTimestamp(),
-      });
+        body: opsMessageText.trim(),
+      }),
+    });
+    if (res.ok) {
       setOpsMessageText('');
-    } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.WRITE,
-        `emergencyCases/${selectedCase.id}/messages`
-      );
+      setAutomationFeedback(`Message sent to client for ${selectedCase.caseRef}.`);
     }
   };
 
@@ -811,16 +619,24 @@ export default function OperationsControlRoomPage() {
     currentConsent: boolean
   ) => {
     if (!isCoordinator) return;
-    try {
-      await setDoc(doc(db, 'advocateStatuses', advId), {
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/operations', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'update_advocate_status',
         advocateId: advId,
         availableNow: !currentAvailable,
         locationConsent: currentConsent,
         serviceAreaNote: 'Updated by 24×7 Operations Control Room',
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `advocateStatuses/${advId}`);
+      }),
+    });
+    if (res.ok) {
+      await fetchOperationsData();
     }
   };
 
@@ -829,46 +645,21 @@ export default function OperationsControlRoomPage() {
     status: AdvocateEnrolmentStatus
   ) => {
     if (!isAdmin || !user) return;
-    try {
-      await updateDoc(doc(db, 'advocateEnrolments', enrolment.id), {
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/enrolments', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        enrolmentRef: enrolment.enrolmentRef,
         status,
-        verificationNotes: sanitizeString(
-          `Reviewed by Operations Admin (${status})`,
-          FIELD_LIMITS.VERIFICATION_NOTES_MAX
-        ),
-        updatedAt: serverTimestamp(),
-      });
-
-      if (status === 'APPROVED & ACTIVE') {
-        const advocateProfileId = ADVOCATES[0].id;
-        await setDoc(doc(db, 'verifiedAdvocates', enrolment.userId), {
-          uid: enrolment.userId,
-          advocateId: advocateProfileId,
-          barCouncilId: sanitizeString(enrolment.barCouncilId, FIELD_LIMITS.BAR_ID_MAX),
-          fullName: sanitizeString(enrolment.fullName, FIELD_LIMITS.NAME_MAX),
-          verifiedBy: user.uid,
-          createdAt: serverTimestamp(),
-        });
-        await updateDoc(doc(db, 'users', enrolment.userId), {
-          role: 'advocate',
-          linkedAdvocateId: advocateProfileId,
-          barCouncilId: sanitizeString(enrolment.barCouncilId, FIELD_LIMITS.BAR_ID_MAX),
-          updatedAt: serverTimestamp(),
-        });
-        await recordAutomationAudit({
-          ruleName: 'Bar Council Approval -> Advocate RBAC Role Sync',
-          triggerEvent: 'ADVOCATE_ENROLMENT_APPROVED',
-          targetCollection: 'verifiedAdvocates',
-          targetDocId: enrolment.userId,
-          summary: `Auto-provisioned advocate RBAC role for ${enrolment.fullName} (${enrolment.barCouncilId}) upon verification approval.`,
-        });
-      }
-    } catch (err) {
-      handleFirestoreError(
-        err,
-        OperationType.UPDATE,
-        `advocateEnrolments/${enrolment.id}`
-      );
+      }),
+    });
+    if (res.ok) {
+      await fetchOperationsData();
     }
   };
 
@@ -876,109 +667,79 @@ export default function OperationsControlRoomPage() {
     if (!isAdmin || !user) return;
     const draft = roleDrafts[targetUser.uid];
     if (!draft) return;
-
-    try {
-      await updateDoc(doc(db, 'users', targetUser.uid), {
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/operations', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'assign_role',
+        uid: targetUser.uid,
         role: draft.role,
-        linkedAdvocateId: draft.role === 'advocate' ? draft.linkedAdvocateId : '',
-        updatedAt: serverTimestamp(),
-      });
-
-      if (draft.role === 'admin') {
-        await setDoc(doc(db, 'admins', targetUser.uid), {
-          uid: targetUser.uid,
-          email: sanitizeString(targetUser.email, FIELD_LIMITS.EMAIL_MAX),
-          displayName: sanitizeString(targetUser.displayName, FIELD_LIMITS.NAME_MAX),
-          assignedBy: user.uid,
-          createdAt: serverTimestamp(),
-        });
-      } else if (
-        targetUser.email.toLowerCase() !== ADMIN_OPERATIONS_EMAIL.toLowerCase()
-      ) {
-        await deleteDoc(doc(db, 'admins', targetUser.uid));
-      }
-
-      if (draft.role === 'coordinator') {
-        await setDoc(doc(db, 'coordinators', targetUser.uid), {
-          uid: targetUser.uid,
-          email: sanitizeString(targetUser.email, FIELD_LIMITS.EMAIL_MAX),
-          displayName: sanitizeString(targetUser.displayName, FIELD_LIMITS.NAME_MAX),
-          assignedBy: user.uid,
-          createdAt: serverTimestamp(),
-        });
-      } else {
-        await deleteDoc(doc(db, 'coordinators', targetUser.uid));
-      }
-
-      if (draft.role === 'advocate') {
-        const chosenAdv =
-          ADVOCATES.find((a) => a.id === draft.linkedAdvocateId) || ADVOCATES[0];
-        await setDoc(doc(db, 'verifiedAdvocates', targetUser.uid), {
-          uid: targetUser.uid,
-          advocateId: chosenAdv.id,
-          barCouncilId: chosenAdv.barCouncilId,
-          fullName: sanitizeString(targetUser.displayName, FIELD_LIMITS.NAME_MAX),
-          verifiedBy: user.uid,
-          createdAt: serverTimestamp(),
-        });
-      } else {
-        await deleteDoc(doc(db, 'verifiedAdvocates', targetUser.uid));
-      }
-
-      await recordAutomationAudit({
-        ruleName: 'RBAC Role Assignment Update',
-        triggerEvent: 'ADVOCATE_ENROLMENT_APPROVED',
-        targetCollection: 'users',
-        targetDocId: targetUser.uid,
-        summary: `Admin assigned role "${draft.role}" to ${targetUser.email}.`,
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${targetUser.uid}`);
+        linkedAdvocateId: draft.linkedAdvocateId,
+      }),
+    });
+    if (res.ok) {
+      setAutomationFeedback(`Assigned role "${draft.role}" to ${targetUser.email}.`);
+      await fetchOperationsData();
     }
   };
 
   const handleAssignDocReviewer = async (docId: string, advocateId: string, status: string) => {
-    const adv = ADVOCATES.find((a) => a.id === advocateId);
-    try {
-      await updateDoc(doc(db, 'documentRequests', docId), {
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/documents', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        caseRef: docId,
+        assignedAdvocateId: advocateId,
         status,
-        assignedAdvocateId: adv ? adv.id : '',
-        assignedAdvocateName: adv ? adv.fullName : '',
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `documentRequests/${docId}`);
+      }),
+    });
+    if (res.ok) {
+      await fetchOperationsData();
     }
   };
 
   const handleSeedAutomationRules = async () => {
     if (!isAdmin || !user) return;
-    try {
-      for (const rule of DEFAULT_AUTOMATION_RULES) {
-        await setDoc(doc(db, 'automationRules', rule.ruleId), {
-          ...rule,
-          executionCount: 0,
-          updatedBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      setAutomationFeedback('Default automation rules provisioned to Firestore.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'automationRules');
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/operations', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action: 'seed_automation_rules' }),
+    });
+    if (res.ok) {
+      setAutomationFeedback('Default automation rules provisioned.');
+      await fetchOperationsData();
     }
   };
 
   const handleToggleRule = async (rule: OpsAutomationRule) => {
     if (!isAdmin || !user) return;
-    try {
-      await updateDoc(doc(db, 'automationRules', rule.id), {
-        enabled: !rule.enabled,
-        updatedBy: user.uid,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `automationRules/${rule.id}`);
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/operations', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action: 'toggle_rule', ruleId: rule.ruleId }),
+    });
+    if (res.ok) {
+      await fetchOperationsData();
     }
   };
 
@@ -990,25 +751,29 @@ export default function OperationsControlRoomPage() {
       setWhStatusMsg('Webhook URL must use HTTPS.');
       return;
     }
-    const webhookId = generateCaseRef('WHK');
-    try {
-      await setDoc(doc(db, 'apiWebhooks', webhookId), {
-        webhookId,
-        name: sanitizeString(whName, FIELD_LIMITS.NAME_MAX),
-        targetUrl: sanitizeString(whUrl, FIELD_LIMITS.WEBHOOK_URL_MAX),
-        events: ['EMERGENCY_CASE_CREATED', 'ADVOCATE_ASSIGNED'],
-        enabled: true,
-        lastStatus: 'Registered',
-        updatedBy: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      setWhName('');
-      setWhUrl('');
-      setWhStatusMsg(`Webhook ${webhookId} registered securely.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `apiWebhooks/${webhookId}`);
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/operations', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'create_webhook',
+        name: whName.trim(),
+        targetUrl: whUrl.trim(),
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setWhStatusMsg(data.error || 'Unable to register webhook.');
+      return;
     }
+    setWhName('');
+    setWhUrl('');
+    setWhStatusMsg(`Webhook ${data.webhookId} registered securely.`);
+    await fetchOperationsData();
   };
 
   const handleTestWebhook = async (wh: OpsWebhook) => {
@@ -1022,6 +787,7 @@ export default function OperationsControlRoomPage() {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
+        webhookId: wh.webhookId,
         targetUrl: wh.targetUrl,
         eventType: wh.events[0] || 'EMERGENCY_CASE_UPDATED',
         dryRun: true,
@@ -1032,29 +798,26 @@ export default function OperationsControlRoomPage() {
       setWhStatusMsg(data.error || 'Webhook test rejected.');
       return;
     }
-    await updateDoc(doc(db, 'apiWebhooks', wh.id), {
-      lastStatus: sanitizeString(`${data.deliveryStatus} (${data.signaturePreview})`, 80),
-      updatedBy: user!.uid,
-      updatedAt: serverTimestamp(),
-    });
     setWhStatusMsg(`Signed dry-run verified for ${wh.name}: ${data.deliveryStatus}`);
+    await fetchOperationsData();
   };
 
   const handleSeedEventSessions = async () => {
     if (!isCoordinator || !user) return;
     setSesStatusMsg(null);
-    try {
-      for (const s of DEFAULT_EVENT_SESSIONS) {
-        await setDoc(doc(db, 'eventSessions', s.sessionId), {
-          ...s,
-          createdBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      setSesStatusMsg('Default Pre-Portal Event Sessions provisioned to Firestore.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'eventSessions');
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/sessions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action: 'seed_defaults' }),
+    });
+    if (res.ok) {
+      setSesStatusMsg('Default Pre-Portal Event Sessions provisioned.');
+      await fetchOperationsData();
     }
   };
 
@@ -1062,31 +825,37 @@ export default function OperationsControlRoomPage() {
     e.preventDefault();
     if (!isCoordinator || !user) return;
     setSesStatusMsg(null);
-    const sessionId = `ses_${Date.now().toString(36)}`;
-    try {
-      await setDoc(doc(db, 'eventSessions', sessionId), {
-        sessionId,
-        title: sanitizeString(sesTitle, FIELD_LIMITS.SESSION_TITLE_MAX),
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/sessions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'create_session',
+        title: sesTitle.trim(),
         category: sesCategory,
-        description: sanitizeString(sesDescription, FIELD_LIMITS.DESCRIPTION_MAX),
-        hostName: sanitizeString(sesHostName, FIELD_LIMITS.SESSION_HOST_MAX),
-        city: sanitizeString(sesCity, FIELD_LIMITS.CITY_MAX),
+        description: sesDescription.trim(),
+        hostName: sesHostName.trim(),
+        city: sesCity.trim(),
         mode: sesMode,
-        scheduledDate: sanitizeString(sesDate, 40),
-        scheduledTime: sanitizeString(sesTime, 32),
+        scheduledDate: sesDate.trim(),
+        scheduledTime: sesTime.trim(),
         durationMinutes: 45,
         capacity: 150,
-        status: 'UPCOMING',
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      setSesTitle('');
-      setSesDescription('');
-      setSesStatusMsg(`Event Session ${sessionId} published.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `eventSessions/${sessionId}`);
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setSesStatusMsg(data.error || 'Unable to publish event session.');
+      return;
     }
+    setSesTitle('');
+    setSesDescription('');
+    setSesStatusMsg(`Event Session ${data.sessionId} published.`);
+    await fetchOperationsData();
   };
 
   const handleUpdateSessionStatus = async (
@@ -1094,13 +863,18 @@ export default function OperationsControlRoomPage() {
     status: EventSessionStatus
   ) => {
     if (!isCoordinator) return;
-    try {
-      await updateDoc(doc(db, 'eventSessions', sessionId), {
-        status,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `eventSessions/${sessionId}`);
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/sessions', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ target: 'session', sessionId, status }),
+    });
+    if (res.ok) {
+      await fetchOperationsData();
     }
   };
 
@@ -1109,31 +883,41 @@ export default function OperationsControlRoomPage() {
     checkInStatus: CheckInStatus
   ) => {
     if (!isCoordinator) return;
-    try {
-      await updateDoc(doc(db, 'sessionRegistrations', regId), {
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/sessions', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        target: 'registration',
+        registrationRef: regId,
         checkInStatus,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `sessionRegistrations/${regId}`);
+      }),
+    });
+    if (res.ok) {
+      await fetchOperationsData();
     }
   };
 
   const handleSeedAcademySessions = async () => {
     if (!isCoordinator || !user) return;
     setAcadStatusMsg(null);
-    try {
-      for (const s of DEFAULT_ACADEMY_SESSIONS) {
-        await setDoc(doc(db, 'academySessions', s.sessionId), {
-          ...s,
-          createdBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      setAcadStatusMsg('Default Advocates Academy Sessions provisioned to Firestore.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'academySessions');
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/academy', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action: 'seed_defaults' }),
+    });
+    if (res.ok) {
+      setAcadStatusMsg('Default Advocates Academy Sessions provisioned.');
+      await fetchOperationsData();
     }
   };
 
@@ -1141,36 +925,39 @@ export default function OperationsControlRoomPage() {
     e.preventDefault();
     if (!isCoordinator || !user) return;
     setAcadStatusMsg(null);
-    const sessionId = `acad_${Date.now().toString(36)}`;
-    try {
-      await setDoc(doc(db, 'academySessions', sessionId), {
-        sessionId,
-        title: sanitizeString(acadTitle, FIELD_LIMITS.SESSION_TITLE_MAX),
-        facultyName: sanitizeString(acadFacultyName, FIELD_LIMITS.NAME_MAX),
-        facultyTitle: sanitizeString(acadFacultyTitle, 160),
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/academy', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'create_session',
+        title: acadTitle.trim(),
+        facultyName: acadFacultyName.trim(),
+        facultyTitle: acadFacultyTitle.trim(),
         facultyTier: acadFacultyTier,
-        practiceFocus: sanitizeString(acadPracticeFocus, FIELD_LIMITS.PRACTICE_AREA_MAX),
+        practiceFocus: acadPracticeFocus.trim(),
         format: acadFormat,
-        cityVenue: sanitizeString(acadCityVenue, 160),
-        scheduledDate: sanitizeString(acadDate, 40),
-        scheduledTime: sanitizeString(acadTime, 32),
+        cityVenue: acadCityVenue.trim(),
+        scheduledDate: acadDate.trim(),
+        scheduledTime: acadTime.trim(),
         durationMinutes: 90,
         seatCapacity: 100,
-        curriculumNotes: sanitizeString(
-          acadCurriculumNotes,
-          FIELD_LIMITS.ACADEMY_CURRICULUM_MAX
-        ),
-        status: 'OPEN',
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      setAcadTitle('');
-      setAcadCurriculumNotes('');
-      setAcadStatusMsg(`Advocates Academy Session ${sessionId} published.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `academySessions/${sessionId}`);
+        curriculumNotes: acadCurriculumNotes.trim(),
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setAcadStatusMsg(data.error || 'Unable to publish Academy session.');
+      return;
     }
+    setAcadTitle('');
+    setAcadCurriculumNotes('');
+    setAcadStatusMsg(`Advocates Academy Session ${data.sessionId} published.`);
+    await fetchOperationsData();
   };
 
   const handleUpdateAcademySessionStatus = async (
@@ -1178,13 +965,18 @@ export default function OperationsControlRoomPage() {
     status: AcademySessionStatus
   ) => {
     if (!isCoordinator) return;
-    try {
-      await updateDoc(doc(db, 'academySessions', sessionId), {
-        status,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `academySessions/${sessionId}`);
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/academy', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ target: 'session', sessionId, status }),
+    });
+    if (res.ok) {
+      await fetchOperationsData();
     }
   };
 
@@ -1193,13 +985,22 @@ export default function OperationsControlRoomPage() {
     status: AcademyEnrollmentStatus
   ) => {
     if (!isCoordinator) return;
-    try {
-      await updateDoc(doc(db, 'academyEnrollments', enrollmentId), {
+    const token = await getIdToken();
+    if (!token) return;
+    const res = await fetch('/api/v1/academy', {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        target: 'enrollment',
+        enrollmentRef: enrollmentId,
         status,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `academyEnrollments/${enrollmentId}`);
+      }),
+    });
+    if (res.ok) {
+      await fetchOperationsData();
     }
   };
 
@@ -1235,7 +1036,13 @@ export default function OperationsControlRoomPage() {
           )}
           <button
             type="button"
-            onClick={signInWithGoogle}
+            onClick={() =>
+              openSignInModal({
+                preferAdmin: true,
+                promptMessage:
+                  'Sign in as Operations Administrator or an authorized Coordinator to open the 24×7 Control Room.',
+              })
+            }
             className="inline-flex items-center gap-2 px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold rounded-lg"
           >
             <LogIn className="w-4 h-4" />
@@ -1932,7 +1739,7 @@ export default function OperationsControlRoomPage() {
             {eventSessions.length === 0 ? (
               <p className="text-xs text-slate-500">
                 Built-in default sessions are active on /sessions. Click &ldquo;Provision Default
-                Event Sessions&rdquo; to manage or toggle their statuses in Firestore.
+                Event Sessions&rdquo; to sync or toggle their statuses.
               </p>
             ) : (
               <div className="divide-y divide-slate-100 text-xs">
@@ -2179,7 +1986,7 @@ export default function OperationsControlRoomPage() {
             {academySessions.length === 0 ? (
               <p className="text-xs text-slate-500">
                 Default Academy sessions are live on /academy. Click &ldquo;Provision Default
-                Academy Sessions&rdquo; to manage their statuses in Firestore.
+                Academy Sessions&rdquo; to sync or manage their statuses.
               </p>
             ) : (
               <div className="divide-y divide-slate-100 text-xs">
@@ -2298,7 +2105,7 @@ export default function OperationsControlRoomPage() {
               </h2>
               <p className="text-xs text-slate-600">
                 Assign Client, Verified Advocate, Operations Coordinator, or Super Administrator
-                roles. Role grants synchronize to authoritative Firestore RBAC collections.
+                roles. Role grants synchronize immediately to server-side RBAC enforcement.
               </p>
             </div>
           </div>
@@ -2417,7 +2224,7 @@ export default function OperationsControlRoomPage() {
                 </h2>
                 <p className="text-xs text-slate-600">
                   Deterministic legal triage, SLA escalations, RBAC provisioning, and webhook
-                  triggers stored in Firestore.
+                  triggers managed server-side.
                 </p>
               </div>
               {isAdmin && (

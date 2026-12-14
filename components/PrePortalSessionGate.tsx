@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   CalendarClock,
@@ -11,20 +11,11 @@ import {
   MapPin,
   RefreshCw,
 } from 'lucide-react';
-import {
-  collection,
-  limit,
-  onSnapshot,
-  query,
-  where,
-} from 'firebase/firestore';
-import { OperationType, db, handleFirestoreError } from '@/lib/firebase';
-import { useFirebase } from '@/components/FirebaseProvider';
+import { useAuth } from '@/components/AuthProvider';
 import {
   CheckInStatus,
   DEFAULT_EVENT_SESSIONS,
   EventSessionItem,
-  EventSessionStatus,
   PortalIntent,
 } from '@/lib/sessions-data';
 
@@ -48,7 +39,7 @@ export function PrePortalSessionGate({
   portalIntent,
   children,
 }: PrePortalSessionGateProps) {
-  const { user, authReady, role, getIdToken } = useFirebase();
+  const { user, authReady, role, getIdToken } = useAuth();
 
   const [dbSessions, setDbSessions] = useState<EventSessionItem[]>([]);
   const [registrations, setRegistrations] = useState<SessionRegistrationRow[]>([]);
@@ -65,75 +56,48 @@ export function PrePortalSessionGate({
   const [unlockedManually, setUnlockedManually] = useState(false);
   const [forceChangeView, setForceChangeView] = useState(false);
 
-  useEffect(() => {
-    const unsubSessions = onSnapshot(
-      query(collection(db, 'eventSessions'), limit(25)),
-      (snap) => {
-        const list: EventSessionItem[] = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            sessionId: String(data.sessionId || d.id),
-            title: String(data.title || 'Legal Shield Session'),
-            category: data.category,
-            description: String(data.description || ''),
-            hostName: String(data.hostName || ''),
-            city: String(data.city || ''),
-            mode: data.mode || 'Online Live Session',
-            scheduledDate: String(data.scheduledDate || ''),
-            scheduledTime: String(data.scheduledTime || ''),
-            durationMinutes: Number(data.durationMinutes || 30),
-            capacity: Number(data.capacity || 150),
-            status: (data.status as EventSessionStatus) || 'UPCOMING',
-          };
-        });
-        setDbSessions(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'eventSessions')
-    );
-
-    return () => unsubSessions();
-  }, []);
-
   const uid = user?.uid;
-  const emailVerified = Boolean(user?.emailVerified);
+
+  const fetchSessionsState = useCallback(async () => {
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/v1/sessions', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        cache: 'no-store',
+      });
+      const data = await res.json();
+      if (Array.isArray(data.sessions)) {
+        setDbSessions(data.sessions as EventSessionItem[]);
+      }
+      if (Array.isArray(data.myRegistrations)) {
+        const rows: SessionRegistrationRow[] = data.myRegistrations.map(
+          (r: Record<string, unknown>) => ({
+            id: String(r.id || r.registrationRef || ''),
+            registrationRef: String(r.registrationRef || ''),
+            sessionId: String(r.sessionId || ''),
+            sessionTitle: String(r.sessionTitle || ''),
+            attendanceMode: r.attendanceMode === 'In-Person' ? 'In-Person' : 'Online',
+            portalIntent: (r.portalIntent as PortalIntent) || portalIntent,
+            checkInStatus: (r.checkInStatus as CheckInStatus) || 'REGISTERED',
+            createdAtMs:
+              typeof r.createdAt === 'string' ? Date.parse(r.createdAt) || 0 : 0,
+          })
+        );
+        setRegistrations(rows);
+      }
+      setLoadedRegistrations(true);
+    } catch {
+      setLoadedRegistrations(true);
+    }
+  }, [getIdToken, portalIntent]);
 
   useEffect(() => {
-    if (!authReady || !uid || !emailVerified) return;
-
-    const qReg = query(
-      collection(db, 'sessionRegistrations'),
-      where('userId', '==', uid),
-      limit(15)
-    );
-
-    const unsubReg = onSnapshot(
-      qReg,
-      (snap) => {
-        const rows: SessionRegistrationRow[] = snap.docs
-          .map((d) => {
-            const data = d.data();
-            const ts = data.createdAt?.toMillis ? data.createdAt.toMillis() : 0;
-            return {
-              id: d.id,
-              registrationRef: String(data.registrationRef || d.id),
-              sessionId: String(data.sessionId || ''),
-              sessionTitle: String(data.sessionTitle || ''),
-              attendanceMode:
-                data.attendanceMode === 'In-Person' ? ('In-Person' as const) : ('Online' as const),
-              portalIntent: (data.portalIntent as PortalIntent) || portalIntent,
-              checkInStatus: (data.checkInStatus as CheckInStatus) || 'REGISTERED',
-              createdAtMs: ts,
-            };
-          })
-          .sort((a, b) => b.createdAtMs - a.createdAtMs);
-        setRegistrations(rows);
-        setLoadedRegistrations(true);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'sessionRegistrations')
-    );
-
-    return () => unsubReg();
-  }, [authReady, uid, emailVerified, portalIntent]);
+    if (!authReady) return;
+    const timer = setTimeout(() => {
+      void fetchSessionsState();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [authReady, uid, fetchSessionsState]);
 
   const mergedSessions = useMemo(() => {
     const map = new Map<string, EventSessionItem>();
@@ -201,6 +165,7 @@ export function PrePortalSessionGate({
         return;
       }
 
+      await fetchSessionsState();
       setForceChangeView(false);
       setUnlockedManually(true);
     } catch (err) {
@@ -216,7 +181,7 @@ export function PrePortalSessionGate({
     return <>{children}</>;
   }
 
-  if (authReady && user && emailVerified && !loadedRegistrations && !unlockedManually) {
+  if (authReady && user && user.emailVerified && !loadedRegistrations && !unlockedManually) {
     return (
       <div className="p-6 rounded-xl bg-white border border-slate-200 text-xs text-slate-600">
         Verifying Pre-Portal Event Session status...

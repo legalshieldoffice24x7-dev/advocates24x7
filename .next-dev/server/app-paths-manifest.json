@@ -1,0 +1,11 @@
+{
+  "/api/auth/route": "app/api/auth/route.js",
+  "/page": "app/page.js",
+  "/services/page": "app/services/page.js",
+  "/advocates/page": "app/advocates/page.js",
+  "/consult/page": "app/consult/page.js",
+  "/knowledge/page": "app/knowledge/page.js",
+  "/nri-desk/page": "app/nri-desk/page.js",
+  "/dashboard/page": "app/dashboard/page.js",
+  "/academy/page": "app/academy/page.js"
+}

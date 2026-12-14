@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
+import { getStore, persistStore } from '@/lib/app-store';
 import {
-  firestoreRestCommitCreateWithServerTime,
   validateSafeHttpsWebhookUrl,
-  verifyFirebaseBearerToken,
+  verifySessionBearerToken,
 } from '@/lib/server-auth';
 import { generateCaseRef, sanitizeString } from '@/lib/validation';
 
@@ -11,11 +11,18 @@ const EPHEMERAL_WEBHOOK_SECRET =
   process.env.WEBHOOK_SIGNING_SECRET || crypto.randomBytes(32).toString('hex');
 
 export async function POST(req: NextRequest) {
-  const caller = await verifyFirebaseBearerToken(req);
+  const caller = await verifySessionBearerToken(req);
   if (!caller || !caller.emailVerified) {
     return NextResponse.json(
-      { error: 'Unauthorized: Verified Firebase Bearer token required.' },
+      { error: 'Unauthorized: Verified session Bearer token required.' },
       { status: 401 }
+    );
+  }
+
+  if (caller.role !== 'admin') {
+    return NextResponse.json(
+      { error: 'Forbidden: Operations Administrator privileges required.' },
+      { status: 403 }
     );
   }
 
@@ -85,25 +92,37 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  const store = getStore();
+  const webhookId = typeof body.webhookId === 'string' ? body.webhookId.trim() : '';
+  const signaturePreview = `sha256=${signature.slice(0, 18)}...`;
+  const now = new Date().toISOString();
+
+  if (webhookId && store.apiWebhooks[webhookId]) {
+    store.apiWebhooks[webhookId].lastStatus = sanitizeString(
+      `${deliveryStatus} (${signaturePreview})`,
+      80
+    );
+    store.apiWebhooks[webhookId].updatedBy = caller.uid;
+    store.apiWebhooks[webhookId].updatedAt = now;
+  }
+
   const logId = generateCaseRef('AUT');
-  await firestoreRestCommitCreateWithServerTime(
-    caller.idToken,
-    `automationLogs/${logId}`,
-    {
-      logId,
-      ruleName: 'HMAC-Signed Webhook Dispatch on Case Progression',
-      triggerEvent: 'WEBHOOK_STATUS_DISPATCH',
-      targetCollection: 'apiWebhooks',
-      targetDocId: urlCheck.parsed.hostname.slice(0, 120),
-      status: deliveryStatus.startsWith('DELIVERED') || dryRun ? 'EXECUTED' : 'FAILED',
-      summary: sanitizeString(
-        `Webhook ${dryRun ? 'dry-run signed' : 'dispatched'} (${eventType}) to ${urlCheck.parsed.hostname} -> ${deliveryStatus}.`,
-        600
-      ),
-      triggeredByUid: caller.uid,
-    },
-    ['createdAt']
-  );
+  store.automationLogs[logId] = {
+    id: logId,
+    logId,
+    ruleName: 'HMAC-Signed Webhook Dispatch on Case Progression',
+    triggerEvent: 'WEBHOOK_STATUS_DISPATCH',
+    targetCollection: 'apiWebhooks',
+    targetDocId: urlCheck.parsed.hostname.slice(0, 120),
+    status: deliveryStatus.startsWith('DELIVERED') || dryRun ? 'EXECUTED' : 'FAILED',
+    summary: sanitizeString(
+      `Webhook ${dryRun ? 'dry-run signed' : 'dispatched'} (${eventType}) to ${urlCheck.parsed.hostname} -> ${deliveryStatus}.`,
+      600
+    ),
+    triggeredByUid: caller.uid,
+    createdAt: now,
+  };
+  persistStore();
 
   return NextResponse.json({
     ok: true,
@@ -111,7 +130,7 @@ export async function POST(req: NextRequest) {
     deliveryStatus,
     httpStatus,
     targetHost: urlCheck.parsed.hostname,
-    signaturePreview: `sha256=${signature.slice(0, 18)}...`,
+    signaturePreview,
     payload: eventPayload,
   });
 }

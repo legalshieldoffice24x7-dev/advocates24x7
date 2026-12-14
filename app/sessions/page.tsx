@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   CalendarClock,
@@ -11,9 +11,7 @@ import {
   ArrowRight,
   LogIn,
 } from 'lucide-react';
-import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
-import { OperationType, db, handleFirestoreError } from '@/lib/firebase';
-import { useFirebase } from '@/components/FirebaseProvider';
+import { useAuth } from '@/components/AuthProvider';
 import { RolePortalNav } from '@/components/RolePortalNav';
 import {
   CheckInStatus,
@@ -21,7 +19,6 @@ import {
   EVENT_SESSION_CATEGORIES,
   EventSessionCategory,
   EventSessionItem,
-  EventSessionStatus,
   PortalIntent,
 } from '@/lib/sessions-data';
 
@@ -37,7 +34,7 @@ interface MyRegistrationItem {
 }
 
 export default function EventSessionsPage() {
-  const { user, authReady, role, signInWithGoogle, getIdToken } = useFirebase();
+  const { user, role, openSignInModal, getIdToken } = useAuth();
 
   const [dbSessions, setDbSessions] = useState<EventSessionItem[]>([]);
   const [myRegistrations, setMyRegistrations] = useState<MyRegistrationItem[]>([]);
@@ -52,75 +49,44 @@ export default function EventSessionsPage() {
   const [confirmationRef, setConfirmationRef] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const fetchSessionsData = useCallback(async () => {
+    const token = await getIdToken();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const res = await fetch('/api/v1/sessions', { headers, cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (Array.isArray(data.sessions)) {
+      setDbSessions(data.sessions as EventSessionItem[]);
+    }
+    if (Array.isArray(data.myRegistrations)) {
+      setMyRegistrations(
+        data.myRegistrations.map((item: Record<string, unknown>) => ({
+          id: String(item.registrationRef || item.id),
+          registrationRef: String(item.registrationRef || item.id),
+          sessionId: String(item.sessionId || ''),
+          sessionTitle: String(item.sessionTitle || ''),
+          attendanceMode:
+            item.attendanceMode === 'In-Person'
+              ? ('In-Person' as const)
+              : ('Online' as const),
+          portalIntent: (item.portalIntent as PortalIntent) || 'Client Portal',
+          checkInStatus: (item.checkInStatus as CheckInStatus) || 'REGISTERED',
+          createdAtMs: item.createdAt ? new Date(String(item.createdAt)).getTime() : 0,
+        }))
+      );
+    } else {
+      setMyRegistrations([]);
+    }
+  }, [getIdToken]);
+
   useEffect(() => {
-    const unsub = onSnapshot(
-      query(collection(db, 'eventSessions'), limit(30)),
-      (snap) => {
-        setDbSessions(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              sessionId: String(data.sessionId || d.id),
-              title: String(data.title || 'Legal Shield Event Session'),
-              category: data.category as EventSessionCategory,
-              description: String(data.description || ''),
-              hostName: String(data.hostName || ''),
-              city: String(data.city || ''),
-              mode: (data.mode as EventSessionItem['mode']) || 'Online Live Session',
-              scheduledDate: String(data.scheduledDate || ''),
-              scheduledTime: String(data.scheduledTime || ''),
-              durationMinutes: Number(data.durationMinutes || 30),
-              capacity: Number(data.capacity || 150),
-              status: (data.status as EventSessionStatus) || 'UPCOMING',
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'eventSessions')
-    );
-
-    return () => unsub();
-  }, []);
-
-  const uid = user?.uid;
-  const emailVerified = Boolean(user?.emailVerified);
-
-  useEffect(() => {
-    if (!authReady || !uid || !emailVerified) return;
-
-    const qReg = query(
-      collection(db, 'sessionRegistrations'),
-      where('userId', '==', uid),
-      limit(20)
-    );
-
-    const unsubReg = onSnapshot(
-      qReg,
-      (snap) => {
-        const list: MyRegistrationItem[] = snap.docs
-          .map((d) => {
-            const data = d.data();
-            const ts = data.createdAt?.toMillis ? data.createdAt.toMillis() : 0;
-            return {
-              id: d.id,
-              registrationRef: String(data.registrationRef || d.id),
-              sessionId: String(data.sessionId || ''),
-              sessionTitle: String(data.sessionTitle || ''),
-              attendanceMode:
-                data.attendanceMode === 'In-Person' ? ('In-Person' as const) : ('Online' as const),
-              portalIntent: (data.portalIntent as PortalIntent) || 'Client Portal',
-              checkInStatus: (data.checkInStatus as CheckInStatus) || 'REGISTERED',
-              createdAtMs: ts,
-            };
-          })
-          .sort((a, b) => b.createdAtMs - a.createdAtMs);
-        setMyRegistrations(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'sessionRegistrations')
-    );
-
-    return () => unsubReg();
-  }, [authReady, uid, emailVerified]);
+    const timer = setTimeout(() => {
+      void fetchSessionsData();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [fetchSessionsData, user?.uid]);
 
   const mergedSessions = useMemo(() => {
     const map = new Map<string, EventSessionItem>();
@@ -145,33 +111,33 @@ export default function EventSessionsPage() {
     setErrorMsg(null);
     setConfirmationRef(null);
 
-    if (!user) {
-      await signInWithGoogle();
-      return;
+    let activeUser = user;
+    let activeToken = await getIdToken();
+    if (!activeUser || !activeToken) {
+      const authRes = await openSignInModal({
+        promptMessage:
+          'Sign in or create an account to register and check in for this Legal Shield event session.',
+      });
+      if (!authRes) return;
+      activeUser = authRes.user;
+      activeToken = authRes.token;
     }
 
     setSubmitting(true);
     try {
-      const token = await getIdToken();
-      if (!token) {
-        setErrorMsg('Please sign in with a verified Google account to register.');
-        setSubmitting(false);
-        return;
-      }
-
       const res = await fetch('/api/v1/sessions', {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${activeToken}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
           action: 'register',
           sessionId: selectedSession.sessionId,
           sessionTitle: selectedSession.title,
-          attendeeName: user.displayName || 'Legal Shield Attendee',
-          attendeeEmail: user.email || '',
-          attendeeRole: role,
+          attendeeName: activeUser.displayName || 'Legal Shield Attendee',
+          attendeeEmail: activeUser.email || '',
+          attendeeRole: activeUser.role || role,
           attendanceMode,
           portalIntent,
           checkInStatus: 'CHECKED_IN',
@@ -186,6 +152,7 @@ export default function EventSessionsPage() {
       }
 
       setConfirmationRef(data.registrationRef);
+      await fetchSessionsData();
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Unable to submit event registration.'
@@ -198,7 +165,7 @@ export default function EventSessionsPage() {
   const handleUpdateCheckIn = async (registrationRef: string, nextStatus: CheckInStatus) => {
     const token = await getIdToken();
     if (!token) return;
-    await fetch('/api/v1/sessions', {
+    const res = await fetch('/api/v1/sessions', {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -210,6 +177,9 @@ export default function EventSessionsPage() {
         checkInStatus: nextStatus,
       }),
     });
+    if (res.ok) {
+      await fetchSessionsData();
+    }
   };
 
   const targetPortalHref =
@@ -408,7 +378,7 @@ export default function EventSessionsPage() {
               {!user ? (
                 <>
                   <LogIn className="w-4 h-4" />
-                  Sign In with Google to Register &amp; Check-In
+                  Sign In to Register &amp; Check-In
                 </>
               ) : submitting ? (
                 'Recording Session Check-In...'

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
   Scale,
@@ -14,17 +14,6 @@ import {
 } from 'lucide-react';
 import { buildWhatsAppDeepLink } from '@/lib/whatsapp-config';
 import {
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  where,
-} from 'firebase/firestore';
-import {
   ADVOCATE_PRACTICE_AREAS,
   ConsultationMode,
   INDIAN_STATES,
@@ -33,12 +22,10 @@ import {
 import { LANGUAGES_SUPPORTED } from '@/lib/legal-data';
 import {
   FIELD_LIMITS,
-  generateCaseRef,
   isValidIndianMobile,
   sanitizeString,
 } from '@/lib/validation';
-import { OperationType, db, handleFirestoreError } from '@/lib/firebase';
-import { useFirebase } from '@/components/FirebaseProvider';
+import { useAuth } from '@/components/AuthProvider';
 
 const CONSULTATION_MODE_OPTIONS: ConsultationMode[] = [
   'Video Consultation',
@@ -61,7 +48,7 @@ interface ExistingEnrolment {
 }
 
 export default function AdvocateEnrollPage() {
-  const { user, authReady, signInWithGoogle } = useFirebase();
+  const { user, authReady, openSignInModal, getIdToken } = useAuth();
 
   const [fullName, setFullName] = useState<string | null>(null);
   const [email, setEmail] = useState<string | null>(null);
@@ -97,40 +84,45 @@ export default function AdvocateEnrollPage() {
   const [submittedRef, setSubmittedRef] = useState<string | null>(null);
   const [myEnrolments, setMyEnrolments] = useState<ExistingEnrolment[]>([]);
 
-  const uid = user?.uid;
+  const fetchMyEnrolments = useCallback(async () => {
+    const token = await getIdToken();
+    if (!token) return;
+    try {
+      const res = await fetch('/api/v1/enrolments', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.enrolments)) {
+        setMyEnrolments(
+          data.enrolments.map((d: Record<string, unknown>) => ({
+            id: String(d.id || d.enrolmentRef || ''),
+            enrolmentRef: String(d.enrolmentRef || ''),
+            fullName: String(d.fullName || ''),
+            barCouncilId: String(d.barCouncilId || ''),
+            stateBarCouncil: String(d.stateBarCouncil || ''),
+            status: String(d.status || ''),
+            verificationNotes: String(d.verificationNotes || ''),
+            createdLabel:
+              typeof d.createdAt === 'string'
+                ? new Date(d.createdAt).toLocaleDateString('en-IN')
+                : new Date().toLocaleDateString('en-IN'),
+          }))
+        );
+      }
+    } catch {
+      // Ignore transient load error
+    }
+  }, [getIdToken]);
 
   useEffect(() => {
-    if (!authReady || !uid || !user?.emailVerified) return;
-    const q = query(
-      collection(db, 'advocateEnrolments'),
-      where('userId', '==', uid),
-      orderBy('createdAt', 'desc'),
-      limit(10)
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        setMyEnrolments(
-          snap.docs.map((d) => {
-            const data = d.data();
-            const ts = data.createdAt?.toDate ? data.createdAt.toDate() : new Date();
-            return {
-              id: d.id,
-              enrolmentRef: data.enrolmentRef,
-              fullName: data.fullName,
-              barCouncilId: data.barCouncilId,
-              stateBarCouncil: data.stateBarCouncil,
-              status: data.status,
-              verificationNotes: data.verificationNotes || '',
-              createdLabel: ts.toLocaleDateString('en-IN'),
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'advocateEnrolments')
-    );
-    return () => unsub();
-  }, [authReady, uid, user?.emailVerified]);
+    if (!authReady || !user) return;
+    const timer = setTimeout(() => {
+      void fetchMyEnrolments();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [authReady, user, fetchMyEnrolments]);
 
   const toggleItem = (
     list: string[],
@@ -139,7 +131,7 @@ export default function AdvocateEnrollPage() {
     max: number
   ) => {
     if (list.includes(value)) {
-      if (list.length === 1) return; // keep at least 1 selected
+      if (list.length === 1) return;
       setList(list.filter((item) => item !== value));
     } else if (list.length < max) {
       setList([...list, value]);
@@ -214,56 +206,58 @@ export default function AdvocateEnrollPage() {
       return;
     }
 
-    let activeUser = user;
-    if (!activeUser) {
-      activeUser = await signInWithGoogle();
-    }
-    if (!activeUser || !activeUser.emailVerified) {
-      setErrorMsg(
-        'Please sign in with a verified Google account to submit your Bar Council enrolment application.'
-      );
-      return;
+    let token = await getIdToken();
+    if (!user || !token) {
+      const authRes = await openSignInModal({
+        promptMessage: 'Sign in or create an account to submit your Bar Council advocate enrolment application.',
+      });
+      if (!authRes) {
+        setErrorMsg('Please sign in to submit your Bar Council enrolment application.');
+        return;
+      }
+      token = authRes.token;
     }
 
     setSubmitting(true);
-    const enrolmentRef = generateCaseRef('ADV');
-
     try {
-      await setDoc(doc(db, 'advocateEnrolments', enrolmentRef), {
-        enrolmentRef,
-        userId: activeUser.uid,
-        fullName: sanitizeString(effectiveName, FIELD_LIMITS.NAME_MAX),
-        email: sanitizeString(effectiveEmail, FIELD_LIMITS.EMAIL_MAX),
-        mobile: sanitizeString(mobile, FIELD_LIMITS.PHONE_MAX),
-        barCouncilId: sanitizeString(barCouncilId, FIELD_LIMITS.BAR_ID_MAX),
-        stateBarCouncil: sanitizeString(stateBarCouncil, FIELD_LIMITS.BAR_COUNCIL_MAX),
-        enrolmentYear: parsedYear,
-        practiceAreas: practiceAreas.slice(0, 10),
-        languages: languages.slice(0, 8),
-        courtsOfPractice: sanitizeString(courtsOfPractice, FIELD_LIMITS.COURTS_MAX),
-        policeStationAreas: sanitizeString(
+      const res = await fetch('/api/v1/enrolments', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          fullName: effectiveName,
+          email: effectiveEmail,
+          mobile,
+          barCouncilId,
+          stateBarCouncil,
+          enrolmentYear: parsedYear,
+          practiceAreas,
+          languages,
+          courtsOfPractice,
           policeStationAreas,
-          FIELD_LIMITS.POLICE_AREAS_MAX
-        ),
-        state: sanitizeString(stateName, FIELD_LIMITS.STATE_MAX),
-        district: sanitizeString(district, FIELD_LIMITS.CITY_MAX),
-        city: sanitizeString(city, FIELD_LIMITS.CITY_MAX),
-        officeAddress: sanitizeString(officeAddress, FIELD_LIMITS.OFFICE_ADDRESS_MAX),
-        consultationModes,
-        consultationFeeInr: parsedFee,
-        availableForEmergency24x7,
-        locationConsent,
-        supportingDocuments: supportingDocuments.slice(0, FIELD_LIMITS.FILE_LIST_MAX),
-        barRulesAccepted: true,
-        status: 'PENDING VERIFICATION',
-        verificationNotes: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+          state: stateName,
+          district,
+          city,
+          officeAddress,
+          consultationModes,
+          consultationFeeInr: parsedFee,
+          availableForEmergency24x7,
+          locationConsent,
+          supportingDocuments: supportingDocuments.slice(0, FIELD_LIMITS.FILE_LIST_MAX),
+          barRulesAccepted: true,
+        }),
       });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to submit advocate enrolment.');
+      }
 
-      setSubmittedRef(enrolmentRef);
+      setSubmittedRef(data.enrolmentRef);
+      await fetchMyEnrolments();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `advocateEnrolments/${enrolmentRef}`);
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to submit enrolment.');
     } finally {
       setSubmitting(false);
     }
@@ -298,7 +292,7 @@ export default function AdvocateEnrollPage() {
       {myEnrolments.length > 0 && (
         <div className="p-6 rounded-xl bg-white border border-slate-200 space-y-3">
           <h2 className="text-base font-bold text-slate-950">
-            Your Enrolment & Verification Applications
+            Your Enrolment &amp; Verification Applications
           </h2>
           <div className="divide-y divide-slate-100">
             {myEnrolments.map((item) => (
@@ -381,7 +375,7 @@ export default function AdvocateEnrollPage() {
             <div className="space-y-1 pb-4 border-b border-slate-100">
               <span className="font-mono text-xs font-semibold text-slate-500">01</span>
               <h2 className="text-lg font-bold text-slate-950">
-                Advocate Identity & Bar Council Credentials
+                Advocate Identity &amp; Bar Council Credentials
               </h2>
             </div>
 
@@ -519,7 +513,7 @@ export default function AdvocateEnrollPage() {
             <div className="space-y-1 pb-4 border-b border-slate-100">
               <span className="font-mono text-xs font-semibold text-slate-500">02</span>
               <h2 className="text-lg font-bold text-slate-950">
-                Practice Areas, Languages & Court Jurisdiction
+                Practice Areas, Languages &amp; Court Jurisdiction
               </h2>
             </div>
 
@@ -576,7 +570,7 @@ export default function AdvocateEnrollPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-slate-800">
-                  Courts & Tribunals of Practice *
+                  Courts &amp; Tribunals of Practice *
                 </label>
                 <input
                   type="text"
@@ -670,7 +664,7 @@ export default function AdvocateEnrollPage() {
             <div className="space-y-1 pb-4 border-b border-slate-100">
               <span className="font-mono text-xs font-semibold text-slate-500">03</span>
               <h2 className="text-lg font-bold text-slate-950">
-                Consultation Modes, Standard Fee & 24×7 Duty Preferences
+                Consultation Modes, Standard Fee &amp; 24×7 Duty Preferences
               </h2>
             </div>
 
@@ -729,7 +723,7 @@ export default function AdvocateEnrollPage() {
                 />
                 <span>
                   <strong className="text-slate-950">
-                    Opt-in for 24×7 Emergency & Police Station Legal Assistance Roster
+                    Opt-in for 24×7 Emergency &amp; Police Station Legal Assistance Roster
                   </strong>{' '}
                   — Receive urgent callback requests matching my jurisdiction and practice area.
                 </span>
@@ -744,7 +738,7 @@ export default function AdvocateEnrollPage() {
                 />
                 <span>
                   <strong className="text-slate-950">
-                    Consent to Service Area & Jurisdiction Display
+                    Consent to Service Area &amp; Jurisdiction Display
                   </strong>{' '}
                   — Allow LEGAL SHIELD Operations Control Room to display my city and police station
                   coverage area for urgent client matching.
@@ -759,7 +753,7 @@ export default function AdvocateEnrollPage() {
               <ShieldCheck className="w-5 h-5 text-slate-900 shrink-0 mt-0.5" />
               <div className="space-y-2">
                 <p className="font-semibold text-slate-950">
-                  Bar Council of India Rules & Professional Conduct Declaration
+                  Bar Council of India Rules &amp; Professional Conduct Declaration
                 </p>
                 <label className="flex items-start gap-2.5 cursor-pointer leading-relaxed">
                   <input

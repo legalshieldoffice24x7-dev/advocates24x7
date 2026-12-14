@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import {
-  firestoreRestCommitCreateWithServerTime,
-  verifyFirebaseBearerToken,
-} from '@/lib/server-auth';
+import { getStore, persistStore } from '@/lib/app-store';
+import { verifySessionBearerToken } from '@/lib/server-auth';
 import {
   WhatsAppContext,
   WhatsAppLinkPayload,
@@ -104,10 +102,10 @@ export async function POST(req: NextRequest) {
   const formattedMessage = buildWhatsAppMessage(context, payload);
   const waUrl = buildWhatsAppDeepLink(context, payload, cfg.e164);
 
-  const caller = await verifyFirebaseBearerToken(req);
+  const caller = await verifySessionBearerToken(req);
   if ((dispatchCloudNotification || recordAudit) && (!caller || !caller.emailVerified)) {
     return NextResponse.json(
-      { error: 'Unauthorized: Verified Firebase Bearer token required for server dispatch/audit.' },
+      { error: 'Unauthorized: Verified session Bearer token required for server dispatch/audit.' },
       { status: 401 }
     );
   }
@@ -155,28 +153,25 @@ export async function POST(req: NextRequest) {
 
   let auditLogId: string | undefined;
   if (recordAudit && caller && caller.emailVerified) {
+    const store = getStore();
     const logId = generateCaseRef('AUT');
-    const logRes = await firestoreRestCommitCreateWithServerTime(
-      caller.idToken,
-      `automationLogs/${logId}`,
-      {
-        logId,
-        ruleName: 'WhatsApp 24x7 Desk Escalation',
-        triggerEvent: `WHATSAPP_${context.toUpperCase()}`,
-        targetCollection: payload.caseRef ? 'emergencyCases' : 'whatsappDesk',
-        targetDocId: sanitizeString(payload.caseRef || cfg.e164, 128),
-        status: deliveryMode === 'cloud_api_sent' ? 'SENT_CLOUD_API' : 'HANDOFF_PREPARED',
-        summary: sanitizeString(
-          `WhatsApp (${cfg.display}) escalation (${context}): ${cloudDispatchStatus}`,
-          FIELD_LIMITS.LOG_NOTE_MAX
-        ),
-        triggeredByUid: caller.uid,
-      },
-      ['createdAt']
-    );
-    if (logRes.ok) {
-      auditLogId = logId;
-    }
+    store.automationLogs[logId] = {
+      id: logId,
+      logId,
+      ruleName: 'WhatsApp 24x7 Desk Escalation',
+      triggerEvent: `WHATSAPP_${context.toUpperCase()}`,
+      targetCollection: payload.caseRef ? 'emergencyCases' : 'whatsappDesk',
+      targetDocId: sanitizeString(payload.caseRef || cfg.e164, 128),
+      status: deliveryMode === 'cloud_api_sent' ? 'SENT_CLOUD_API' : 'HANDOFF_PREPARED',
+      summary: sanitizeString(
+        `WhatsApp (${cfg.display}) escalation (${context}): ${cloudDispatchStatus}`,
+        FIELD_LIMITS.LOG_NOTE_MAX
+      ),
+      triggeredByUid: caller.uid,
+      createdAt: new Date().toISOString(),
+    };
+    persistStore();
+    auditLogId = logId;
   }
 
   return NextResponse.json({

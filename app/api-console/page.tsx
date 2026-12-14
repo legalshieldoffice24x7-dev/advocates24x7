@@ -11,7 +11,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { RolePortalNav } from '@/components/RolePortalNav';
-import { useFirebase } from '@/components/FirebaseProvider';
+import { useAuth } from '@/components/AuthProvider';
 import { EMERGENCY_ISSUE_TYPES } from '@/lib/legal-data';
 
 interface ApiEndpointSpec {
@@ -47,7 +47,7 @@ const API_ENDPOINTS: ApiEndpointSpec[] = [
     path: '/api/v1/cases',
     authRequired: true,
     summary:
-      'Fetch authenticated user emergency cases enforced by verified Firebase Bearer token & Firestore rules.',
+      'Fetch authenticated user emergency cases enforced by HMAC-SHA256 Bearer token and server-side RBAC.',
     defaultQueryOrBody: '',
   },
   {
@@ -166,7 +166,7 @@ const API_ENDPOINTS: ApiEndpointSpec[] = [
 ];
 
 export default function ApiConsolePage() {
-  const { user, signInWithGoogle, getIdToken } = useFirebase();
+  const { user, openSignInModal, getIdToken } = useAuth();
 
   const [selectedId, setSelectedId] = useState<string>(API_ENDPOINTS[0].id);
   const [requestBody, setRequestBody] = useState<string>('');
@@ -191,16 +191,19 @@ export default function ApiConsolePage() {
     try {
       const headers: Record<string, string> = {};
       if (selectedSpec.authRequired) {
-        let activeUser = user;
-        if (!activeUser) {
-          activeUser = await signInWithGoogle();
+        let token = await getIdToken();
+        if (!user || !token) {
+          const authRes = await openSignInModal({
+            promptMessage:
+              'Sign in to attach a verified Bearer session token for protected REST API testing.',
+          });
+          token = authRes?.token || null;
         }
-        const token = await getIdToken();
         if (!token) {
           setResponseStatus(401);
           setResponseOutput(
             JSON.stringify(
-              { error: 'Please sign in with Google to attach a verified Bearer token.' },
+              { error: 'Please sign in to attach a verified Bearer session token.' },
               null,
               2
             )
@@ -249,9 +252,9 @@ export default function ApiConsolePage() {
           LEGAL SHIELD API & Automation Console
         </h1>
         <p className="text-sm text-slate-600 max-w-3xl leading-relaxed">
-          Test live REST endpoints backed by cryptographic Firebase Bearer token verification,
-          Firestore Security Rules enforcement, SSRF-hardened webhook signing, and deterministic
-          advocate dispatch automation.
+          Test live REST endpoints backed by HMAC-SHA256 Bearer token verification, server-side
+          role-based access control, SSRF-hardened webhook signing, and deterministic advocate
+          dispatch automation.
         </p>
       </div>
 
@@ -259,16 +262,16 @@ export default function ApiConsolePage() {
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-1.5">
           <Lock className="w-4 h-4 text-slate-900" />
-          <p className="text-xs font-bold text-slate-950">RS256 Token Verification</p>
+          <p className="text-xs font-bold text-slate-950">HMAC Token Verification</p>
           <p className="text-xs text-slate-600">
-            Backend verifies Firebase JWT signatures against Google X.509 certs before executing.
+            Backend verifies HMAC-SHA256 session signatures and timing-safe credentials per request.
           </p>
         </div>
         <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-1.5">
           <Database className="w-4 h-4 text-slate-900" />
-          <p className="text-xs font-bold text-slate-950">Zero-Trust RBAC Rules</p>
+          <p className="text-xs font-bold text-slate-950">Zero-Trust RBAC Enforcement</p>
           <p className="text-xs text-slate-600">
-            Four authoritative roles (Client, Advocate, Coordinator, Admin) enforced in Firestore.
+            Four authoritative roles (Client, Advocate, Coordinator, Admin) enforced server-side.
           </p>
         </div>
         <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-1.5">
