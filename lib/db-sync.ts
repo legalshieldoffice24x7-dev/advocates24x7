@@ -97,12 +97,11 @@ export async function findStoredUserByEmail(email: string): Promise<StoredUser |
   if (mongo) {
     // Query with an exact string literal (no raw object from client) to prevent operator injection
     const doc = await UserModel.findOne({ email: normalized }).exec();
-    if (doc) {
-      const mapped = mapMongoUser(doc);
-      const store = getStore();
-      store.users[mapped.uid] = mapped;
-      return mapped;
-    }
+    if (!doc) return undefined;
+    const mapped = mapMongoUser(doc);
+    const store = getStore();
+    store.users[mapped.uid] = mapped;
+    return mapped;
   }
 
   const store = getStore();
@@ -112,7 +111,8 @@ export async function findStoredUserByEmail(email: string): Promise<StoredUser |
 }
 
 /**
- * Looks up a user by `uid` in MongoDB first when configured, falling back to `app-store.ts`.
+ * Looks up a user by `uid` in MongoDB first when connected, falling back to `app-store.ts`
+ * only when MongoDB is not configured/connected.
  */
 export async function findStoredUserByUid(uid: string): Promise<StoredUser | undefined> {
   const cleanUid = uid.trim();
@@ -121,12 +121,11 @@ export async function findStoredUserByUid(uid: string): Promise<StoredUser | und
   const mongo = await connectMongo();
   if (mongo) {
     const doc = await UserModel.findOne({ uid: cleanUid }).exec();
-    if (doc) {
-      const mapped = mapMongoUser(doc);
-      const store = getStore();
-      store.users[mapped.uid] = mapped;
-      return mapped;
-    }
+    if (!doc) return undefined;
+    const mapped = mapMongoUser(doc);
+    const store = getStore();
+    store.users[mapped.uid] = mapped;
+    return mapped;
   }
 
   const store = getStore();
@@ -134,17 +133,15 @@ export async function findStoredUserByUid(uid: string): Promise<StoredUser | und
 }
 
 /**
- * Persists a user account (create or update) to both MongoDB (when connected)
- * and the fallback server store.
+ * Persists a user account (create or update) to MongoDB (when connected)
+ * and synchronizes the fallback server store.
  */
 export async function saveStoredUser(user: StoredUser): Promise<StoredUser> {
-  const store = getStore();
-  store.users[user.uid] = user;
-  persistStore();
-
   const mongo = await connectMongo();
+  let savedUser = user;
+
   if (mongo) {
-    await UserModel.findOneAndUpdate(
+    const doc = await UserModel.findOneAndUpdate(
       { uid: user.uid },
       {
         $set: {
@@ -161,32 +158,35 @@ export async function saveStoredUser(user: StoredUser): Promise<StoredUser> {
       },
       { upsert: true, new: true, runValidators: true }
     ).exec();
-  }
-
-  return user;
-}
-
-/**
- * Lists all registered users (for Admin RBAC views), merging MongoDB and fallback store records.
- */
-export async function listAllStoredUsers(): Promise<StoredUser[]> {
-  const store = getStore();
-  const byUid = new Map<string, StoredUser>();
-  for (const u of Object.values(store.users)) {
-    byUid.set(u.uid, u);
-  }
-
-  const mongo = await connectMongo();
-  if (mongo) {
-    const docs = await UserModel.find({}).sort({ createdAt: -1 }).limit(100).exec();
-    for (const doc of docs) {
-      const mapped = mapMongoUser(doc);
-      byUid.set(mapped.uid, mapped);
-      store.users[mapped.uid] = mapped;
+    if (doc) {
+      savedUser = mapMongoUser(doc);
     }
   }
 
-  return Array.from(byUid.values());
+  const store = getStore();
+  store.users[savedUser.uid] = savedUser;
+  persistStore();
+
+  return savedUser;
+}
+
+/**
+ * Lists all registered users (for Admin RBAC views) from MongoDB when connected,
+ * or from the fallback store otherwise.
+ */
+export async function listAllStoredUsers(): Promise<StoredUser[]> {
+  const store = getStore();
+  const mongo = await connectMongo();
+  if (mongo) {
+    const docs = await UserModel.find({}).sort({ createdAt: -1 }).limit(100).exec();
+    return docs.map((doc) => {
+      const mapped = mapMongoUser(doc);
+      store.users[mapped.uid] = mapped;
+      return mapped;
+    });
+  }
+
+  return Object.values(store.users);
 }
 
 /**

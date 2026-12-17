@@ -1,12 +1,10 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 import { NextRequest } from 'next/server';
-import {
-  ADMIN_OPERATIONS_EMAIL,
-  getStore,
-  StoredUser,
-} from '@/lib/app-store';
+import { ADMIN_OPERATIONS_EMAIL, getStore, persistStore, StoredUser } from '@/lib/app-store';
 import { findStoredUserByUid, saveStoredUser } from '@/lib/db-sync';
+import { UserModel } from '@/lib/models/User';
+import { connectMongo } from '@/lib/mongodb';
 import { UserRole } from '@/lib/validation';
 
 declare global {
@@ -74,6 +72,27 @@ export function isAdminPasscodeConfigured(): boolean {
   return Boolean(store.adminPasswordHash);
 }
 
+/**
+ * Checks whether Operations Admin passcode is configured in `OPERATIONS_ADMIN_PASSCODE`,
+ * in MongoDB (`users` collection `uid: 'usr_ops_admin'`), or in the fallback store.
+ */
+export async function isAdminPasscodeConfiguredAsync(): Promise<boolean> {
+  if (process.env.OPERATIONS_ADMIN_PASSCODE?.trim()) {
+    return true;
+  }
+
+  const mongo = await connectMongo();
+  if (mongo) {
+    const adminDoc = await UserModel.findOne({ uid: 'usr_ops_admin' })
+      .select('passwordHash')
+      .lean()
+      .exec();
+    return Boolean(adminDoc?.passwordHash);
+  }
+
+  return Boolean(getStore().adminPasswordHash);
+}
+
 export function verifyAdminPasscode(passcode: string): boolean {
   const envPass = process.env.OPERATIONS_ADMIN_PASSCODE?.trim();
   if (envPass) {
@@ -87,17 +106,47 @@ export function verifyAdminPasscode(passcode: string): boolean {
   return verifyPassword(passcode, store.adminPasswordHash);
 }
 
-export async function setInitialAdminPasscode(passcode: string): Promise<StoredUser> {
+/**
+ * Verifies Operations Admin passcode against `OPERATIONS_ADMIN_PASSCODE` or the hashed
+ * `usr_ops_admin` record fetched from MongoDB (or fallback store if DB is not configured).
+ */
+export async function verifyAdminPasscodeAsync(passcode: string): Promise<boolean> {
+  const envPass = process.env.OPERATIONS_ADMIN_PASSCODE?.trim();
+  if (envPass) {
+    const a = Buffer.from(passcode, 'utf8');
+    const b = Buffer.from(envPass, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  const mongo = await connectMongo();
+  if (mongo) {
+    const adminDoc = await UserModel.findOne({ uid: 'usr_ops_admin' })
+      .select('passwordHash')
+      .lean()
+      .exec();
+    if (!adminDoc?.passwordHash) return false;
+    return verifyPassword(passcode, adminDoc.passwordHash);
+  }
+
   const store = getStore();
-  store.adminPasswordHash = hashPassword(passcode);
+  if (!store.adminPasswordHash) return false;
+  return verifyPassword(passcode, store.adminPasswordHash);
+}
+
+export async function setInitialAdminPasscode(passcode: string): Promise<StoredUser> {
+  const adminHash = hashPassword(passcode);
+  const store = getStore();
+  store.adminPasswordHash = adminHash;
 
   const adminUid = 'usr_ops_admin';
   const now = new Date().toISOString();
-  const existing = (await findStoredUserByUid(adminUid)) || store.users[adminUid];
+  const existing = await findStoredUserByUid(adminUid);
   const adminUser: StoredUser = existing
     ? {
         ...existing,
         email: ADMIN_OPERATIONS_EMAIL,
+        passwordHash: adminHash,
         role: 'admin',
         updatedAt: now,
       }
@@ -105,7 +154,7 @@ export async function setInitialAdminPasscode(passcode: string): Promise<StoredU
         uid: adminUid,
         displayName: 'Operations Administrator',
         email: ADMIN_OPERATIONS_EMAIL,
-        passwordHash: '',
+        passwordHash: adminHash,
         preferredLanguage: 'English',
         role: 'admin',
         linkedAdvocateId: '',
@@ -113,21 +162,22 @@ export async function setInitialAdminPasscode(passcode: string): Promise<StoredU
         createdAt: now,
         updatedAt: now,
       };
-  await saveStoredUser(adminUser);
-  return adminUser;
+  const saved = await saveStoredUser(adminUser);
+  persistStore();
+  return saved;
 }
 
 export async function ensureAdminUserRecord(): Promise<StoredUser> {
-  const store = getStore();
   const adminUid = 'usr_ops_admin';
   const now = new Date().toISOString();
-  const existing = (await findStoredUserByUid(adminUid)) || store.users[adminUid];
+  const existing = await findStoredUserByUid(adminUid);
   if (!existing) {
+    const store = getStore();
     const adminUser: StoredUser = {
       uid: adminUid,
       displayName: 'Operations Administrator',
       email: ADMIN_OPERATIONS_EMAIL,
-      passwordHash: '',
+      passwordHash: store.adminPasswordHash || '',
       preferredLanguage: 'English',
       role: 'admin',
       linkedAdvocateId: '',
@@ -135,8 +185,7 @@ export async function ensureAdminUserRecord(): Promise<StoredUser> {
       createdAt: now,
       updatedAt: now,
     };
-    await saveStoredUser(adminUser);
-    return adminUser;
+    return await saveStoredUser(adminUser);
   }
   return existing;
 }
