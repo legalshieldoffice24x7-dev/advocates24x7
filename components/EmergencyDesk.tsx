@@ -299,7 +299,14 @@ export function EmergencyDesk({
       const token = await getIdToken();
       if (user && token) {
         const saved = await persistEmergencyToServer(baseState, token);
-        setActiveCase({ ...baseState, syncedToCloud: true });
+        // Prefer the authoritative server caseRef in case collision checks generated a fresh ID
+        const authoritativeRef = String(saved?.caseRef || baseState.caseRef);
+        setActiveCase({
+          ...baseState,
+          id: authoritativeRef,
+          caseRef: authoritativeRef,
+          syncedToCloud: true,
+        });
         if (saved?.activityLogs) {
           setLogs(
             saved.activityLogs.map((l: Record<string, unknown>) => ({
@@ -334,15 +341,29 @@ export function EmergencyDesk({
     }
   };
 
-  const handleSyncGuestCase = async () => {
+  /**
+   * Transmits an unauthenticated guest intake to `/api/v1/cases` right after the
+   * user signs in or creates a client account, preserving their form data and syncing
+   * with the authoritative server `caseRef`.
+   */
+  const handleSyncGuestCase = async (mode: 'login' | 'register' = 'login') => {
     if (!activeCase) return;
     const authRes = await openSignInModal({
-      promptMessage: `Sign in or create an account to dispatch Case ${activeCase.caseRef} live to our 24×7 Operations Control Room.`,
+      defaultTab: mode,
+      promptMessage: `${
+        mode === 'register' ? 'Create a client account' : 'Sign in'
+      } to dispatch Case ${activeCase.caseRef} live to our 24×7 Operations Control Room.`,
     });
     if (authRes) {
-      await persistEmergencyToServer(activeCase, authRes.token);
-      setActiveCase({ ...activeCase, syncedToCloud: true });
-      await syncCaseFromServer(activeCase.caseRef);
+      const saved = await persistEmergencyToServer(activeCase, authRes.token);
+      const authoritativeRef = String(saved?.caseRef || activeCase.caseRef);
+      setActiveCase({
+        ...activeCase,
+        id: authoritativeRef,
+        caseRef: authoritativeRef,
+        syncedToCloud: true,
+      });
+      await syncCaseFromServer(authoritativeRef);
     }
   };
 
@@ -532,13 +553,22 @@ export function EmergencyDesk({
                 our 24×7 Operations Control Room for live advocate assignment and encrypted messaging.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={handleSyncGuestCase}
-              className="px-4 py-2.5 bg-white text-slate-950 text-xs font-semibold rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
-            >
-              Sign in &amp; Dispatch Live
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleSyncGuestCase('register')}
+                className="px-4 py-2.5 border border-white/30 text-white text-xs font-semibold rounded-lg hover:bg-white/10 transition-colors whitespace-nowrap"
+              >
+                Create Account
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSyncGuestCase('login')}
+                className="px-4 py-2.5 bg-white text-slate-950 text-xs font-semibold rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap"
+              >
+                Sign in &amp; Dispatch Live
+              </button>
+            </div>
           </div>
         )}
 

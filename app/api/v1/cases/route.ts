@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getStore, persistStore, sortDescByCreatedAt } from '@/lib/app-store';
-import { computeAutomatedDispatch } from '@/lib/automation-engine';
-import { EMERGENCY_ISSUE_TYPES, EMERGENCY_STATUSES, EmergencyStatus } from '@/lib/legal-data';
 import { ADVOCATES } from '@/lib/advocates-data';
+import { getStore, persistStore, StoredEmergencyCase } from '@/lib/app-store';
+import { computeAutomatedDispatch } from '@/lib/automation-engine';
+import {
+  allocateUniqueEmergencyCaseRef,
+  createEmergencyCaseRecord,
+  findEmergencyCaseByRef,
+  listEmergencyCases,
+  updateEmergencyCaseRecord,
+} from '@/lib/db-sync';
+import { EMERGENCY_ISSUE_TYPES, EMERGENCY_STATUSES, EmergencyStatus } from '@/lib/legal-data';
 import { verifySessionBearerToken } from '@/lib/server-auth';
 import {
   FIELD_LIMITS,
@@ -21,12 +28,14 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const store = getStore();
   const scope = req.nextUrl.searchParams.get('scope') || '';
   const caseRef = req.nextUrl.searchParams.get('caseRef')?.trim() || '';
 
   if (caseRef) {
-    const item = store.emergencyCases[caseRef];
+    if (!VALID_ID_REGEX.test(caseRef)) {
+      return NextResponse.json({ error: 'Invalid caseRef format.' }, { status: 400 });
+    }
+    const item = await findEmergencyCaseByRef(caseRef);
     if (!item) {
       return NextResponse.json({ error: 'Emergency case not found.' }, { status: 404 });
     }
@@ -44,8 +53,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ caseItem: item });
   }
 
-  const allCases = Object.values(store.emergencyCases);
-  let filtered = allCases;
+  let resolvedScope: 'all' | 'assigned' | 'mine' = 'mine';
+  let assignedAdvocateId = '';
 
   if (scope === 'all') {
     if (caller.role !== 'coordinator' && caller.role !== 'admin') {
@@ -54,26 +63,30 @@ export async function GET(req: NextRequest) {
         { status: 403 }
       );
     }
+    resolvedScope = 'all';
   } else if (scope === 'assigned') {
+    resolvedScope = 'assigned';
     const advocateIdFilter =
       req.nextUrl.searchParams.get('advocateId')?.trim() || caller.linkedAdvocateId;
     if (caller.role === 'admin' && advocateIdFilter) {
-      filtered = allCases.filter((c) => c.assignedAdvocateId === advocateIdFilter);
+      assignedAdvocateId = advocateIdFilter;
     } else if (caller.role === 'advocate' && caller.linkedAdvocateId) {
-      filtered = allCases.filter((c) => c.assignedAdvocateId === caller.linkedAdvocateId);
+      assignedAdvocateId = caller.linkedAdvocateId;
     } else {
-      filtered = [];
+      return NextResponse.json({ uid: caller.uid, count: 0, cases: [] });
     }
-  } else {
-    filtered = allCases.filter((c) => c.userId === caller.uid);
   }
 
-  const sorted = sortDescByCreatedAt(filtered).slice(0, 50);
+  const cases = await listEmergencyCases({
+    scope: resolvedScope,
+    userId: caller.uid,
+    assignedAdvocateId,
+  });
 
   return NextResponse.json({
     uid: caller.uid,
-    count: sorted.length,
-    cases: sorted,
+    count: cases.length,
+    cases,
   });
 }
 
@@ -131,11 +144,9 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Ensure guaranteed-unique crypto caseRef (checks MongoDB + local store so duplicates never overwrite)
   const rawRef = typeof body.caseRef === 'string' ? body.caseRef.trim() : '';
-  const caseRef =
-    rawRef && VALID_ID_REGEX.test(rawRef) && rawRef.length >= 6 && rawRef.length <= 48
-      ? rawRef
-      : generateCaseRef('EMG');
+  const caseRef = await allocateUniqueEmergencyCaseRef(rawRef);
 
   const store = getStore();
   const dispatchPreview = computeAutomatedDispatch({
@@ -150,7 +161,7 @@ export async function POST(req: NextRequest) {
   const cleanCity = sanitizeString(city, FIELD_LIMITS.CITY_MAX);
   const cleanState = sanitizeString(state, FIELD_LIMITS.STATE_MAX);
 
-  store.emergencyCases[caseRef] = {
+  const newCasePayload: StoredEmergencyCase = {
     id: caseRef,
     caseRef,
     userId: caller.uid,
@@ -188,6 +199,8 @@ export async function POST(req: NextRequest) {
     updatedAt: now,
   };
 
+  const savedCase = await createEmergencyCaseRecord(newCasePayload);
+
   const logId = generateCaseRef('AUT');
   store.automationLogs[logId] = {
     id: logId,
@@ -195,7 +208,7 @@ export async function POST(req: NextRequest) {
     ruleName: 'Auto-Match Duty Advocate on Emergency Intake',
     triggerEvent: 'EMERGENCY_CASE_CREATED',
     targetCollection: 'emergencyCases',
-    targetDocId: caseRef,
+    targetDocId: savedCase.caseRef,
     status: 'EXECUTED',
     summary: sanitizeString(
       `Pre-triage scored ${dispatchPreview.urgencyTier} — matched ${dispatchPreview.recommendedAdvocate.fullName} (${dispatchPreview.matchScore}/100: ${dispatchPreview.matchReasons.join(', ')}).`,
@@ -204,15 +217,14 @@ export async function POST(req: NextRequest) {
     triggeredByUid: caller.uid,
     createdAt: now,
   };
-
   persistStore();
 
   return NextResponse.json(
     {
       created: true,
-      caseRef,
-      status: 'REQUEST RECEIVED',
-      caseItem: store.emergencyCases[caseRef],
+      caseRef: savedCase.caseRef,
+      status: savedCase.status,
+      caseItem: savedCase,
       automatedTriage: {
         urgencyTier: dispatchPreview.urgencyTier,
         estimatedResponseWindow: dispatchPreview.estimatedResponseWindow,
@@ -251,8 +263,7 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ error: 'Valid caseRef is required.' }, { status: 400 });
   }
 
-  const store = getStore();
-  const targetCase = store.emergencyCases[caseRef];
+  const targetCase = await findEmergencyCaseByRef(caseRef);
   if (!targetCase) {
     return NextResponse.json({ error: 'Emergency case not found.' }, { status: 404 });
   }
@@ -288,8 +299,8 @@ export async function PATCH(req: NextRequest) {
       ),
       createdAt: now,
     });
-    persistStore();
-    return NextResponse.json({ updated: true, caseItem: targetCase });
+    const updated = await updateEmergencyCaseRecord(targetCase);
+    return NextResponse.json({ updated: true, caseItem: updated });
   }
 
   if (action === 'add_message') {
@@ -318,11 +329,10 @@ export async function PATCH(req: NextRequest) {
       createdAt: now,
     });
     targetCase.updatedAt = now;
-    persistStore();
-    return NextResponse.json({ updated: true, caseItem: targetCase });
+    const updated = await updateEmergencyCaseRecord(targetCase);
+    return NextResponse.json({ updated: true, caseItem: updated });
   }
 
-  // Status / dispatch update (Advocate or Operations only)
   if (!isCoordinator && !isAssignedAdvocate) {
     return NextResponse.json(
       { error: 'Forbidden: Coordinator, Admin, or Assigned Advocate privileges required.' },
@@ -368,6 +378,6 @@ export async function PATCH(req: NextRequest) {
     createdAt: now,
   });
 
-  persistStore();
-  return NextResponse.json({ updated: true, caseItem: targetCase });
+  const updated = await updateEmergencyCaseRecord(targetCase);
+  return NextResponse.json({ updated: true, caseItem: updated });
 }

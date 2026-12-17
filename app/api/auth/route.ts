@@ -1,12 +1,13 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
+import { ADMIN_OPERATIONS_EMAIL, StoredUser } from '@/lib/app-store';
 import {
-  ADMIN_OPERATIONS_EMAIL,
-  findUserByEmail,
-  getStore,
-  persistStore,
-  StoredUser,
-} from '@/lib/app-store';
+  findStoredUserByEmail,
+  findStoredUserByUid,
+  recordAdvocateWorkspaceSignIn,
+  saveStoredUser,
+} from '@/lib/db-sync';
+import { isMongoConfigured } from '@/lib/mongodb';
 import {
   ensureAdminUserRecord,
   hashPassword,
@@ -28,27 +29,30 @@ function formatClientUser(u: StoredUser) {
     role: u.role,
     linkedAdvocateId: u.linkedAdvocateId || null,
     barCouncilId: u.barCouncilId || null,
+    preferredLanguage: u.preferredLanguage || 'English',
   };
 }
 
 export async function GET(req: NextRequest) {
   const caller = await verifySessionBearerToken(req);
   const adminConfigured = isAdminPasscodeConfigured();
+  const mongoConfigured = isMongoConfigured();
 
   if (!caller) {
     return NextResponse.json({
       authenticated: false,
       user: null,
       adminConfigured,
+      mongoConfigured,
     });
   }
 
-  const store = getStore();
-  const stored = store.users[caller.uid];
+  const stored = await findStoredUserByUid(caller.uid);
 
   return NextResponse.json({
     authenticated: true,
     adminConfigured,
+    mongoConfigured,
     user: stored
       ? formatClientUser(stored)
       : {
@@ -59,6 +63,7 @@ export async function GET(req: NextRequest) {
           role: caller.role,
           linkedAdvocateId: caller.linkedAdvocateId || null,
           barCouncilId: caller.barCouncilId || null,
+          preferredLanguage: 'English',
         },
   });
 }
@@ -73,13 +78,18 @@ export async function POST(req: NextRequest) {
 
   const action = typeof body.action === 'string' ? body.action.trim() : 'login';
 
+  // --- Flow 1: Client Portal Create Account ---
   if (action === 'register') {
     const displayName =
       typeof body.displayName === 'string' ? body.displayName.trim() : '';
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const password = typeof body.password === 'string' ? body.password : '';
+    const preferredLanguage =
+      typeof body.preferredLanguage === 'string' && body.preferredLanguage.trim()
+        ? body.preferredLanguage.trim()
+        : 'English';
 
-    if (displayName.length < 2 || !email.includes('@') || email.length < 5) {
+    if (displayName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return NextResponse.json(
         { error: 'Please provide your full name and a valid email address.' },
         { status: 400 }
@@ -98,7 +108,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (findUserByEmail(email)) {
+    if (await findStoredUserByEmail(email)) {
       return NextResponse.json(
         { error: 'An account with this email already exists. Please sign in.' },
         { status: 409 }
@@ -112,7 +122,7 @@ export async function POST(req: NextRequest) {
       displayName: sanitizeString(displayName, FIELD_LIMITS.NAME_MAX),
       email: sanitizeString(email, FIELD_LIMITS.EMAIL_MAX),
       passwordHash: hashPassword(password),
-      preferredLanguage: 'English',
+      preferredLanguage: sanitizeString(preferredLanguage, FIELD_LIMITS.LANGUAGE_MAX),
       role: 'client',
       linkedAdvocateId: '',
       barCouncilId: '',
@@ -120,11 +130,9 @@ export async function POST(req: NextRequest) {
       updatedAt: now,
     };
 
-    const store = getStore();
-    store.users[uid] = newUser;
-    persistStore();
-
+    await saveStoredUser(newUser);
     const token = issueSessionToken(newUser);
+
     return NextResponse.json(
       {
         token,
@@ -134,6 +142,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // --- Flow 2: Client Portal Sign In ---
   if (action === 'login') {
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const password = typeof body.password === 'string' ? body.password : '';
@@ -152,7 +161,7 @@ export async function POST(req: NextRequest) {
           { status: 401 }
         );
       }
-      const adminUser = ensureAdminUserRecord();
+      const adminUser = await ensureAdminUserRecord();
       const token = issueSessionToken(adminUser);
       return NextResponse.json({
         token,
@@ -160,7 +169,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    const existing = findUserByEmail(email);
+    const existing = await findStoredUserByEmail(email);
     if (!existing || !existing.passwordHash || !verifyPassword(password, existing.passwordHash)) {
       return NextResponse.json(
         { error: 'Invalid email or password.' },
@@ -168,10 +177,84 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // Refresh login timestamp in MongoDB/store without altering roles
+    await saveStoredUser({ ...existing, updatedAt: new Date().toISOString() });
     const token = issueSessionToken(existing);
     return NextResponse.json({
       token,
       user: formatClientUser(existing),
+    });
+  }
+
+  // --- Flow 3: Advocate Workspace Sign In ---
+  if (action === 'advocate_login') {
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const barCouncilId =
+      typeof body.barCouncilId === 'string' ? body.barCouncilId.trim() : '';
+
+    if (!email || !password) {
+      return NextResponse.json(
+        { error: 'Advocate email and password are required.' },
+        { status: 400 }
+      );
+    }
+
+    // Support Operations Admin signing into Advocate Workspace for panel preview
+    if (email === ADMIN_OPERATIONS_EMAIL.toLowerCase()) {
+      if (!verifyAdminPasscode(password)) {
+        return NextResponse.json(
+          { error: 'Invalid Operations Administrator credentials.' },
+          { status: 401 }
+        );
+      }
+      const adminUser = await ensureAdminUserRecord();
+      const token = issueSessionToken(adminUser);
+      return NextResponse.json({
+        token,
+        user: formatClientUser(adminUser),
+      });
+    }
+
+    const existing = await findStoredUserByEmail(email);
+    if (!existing || !existing.passwordHash || !verifyPassword(password, existing.passwordHash)) {
+      return NextResponse.json(
+        { error: 'Invalid Advocate Workspace email or password.' },
+        { status: 401 }
+      );
+    }
+
+    if (existing.role !== 'advocate' && existing.role !== 'admin') {
+      return NextResponse.json(
+        {
+          error:
+            'Your account does not hold an active Verified Advocate role yet. Submit Bar Council enrolment at /advocates/enroll and await Operations approval.',
+        },
+        { status: 403 }
+      );
+    }
+
+    // When a Bar Council ID is supplied during Advocate Workspace sign-in, verify it matches
+    // the verified Bar Council credential bound to the advocate's account.
+    if (
+      barCouncilId &&
+      existing.barCouncilId &&
+      existing.barCouncilId.trim().toLowerCase() !== barCouncilId.toLowerCase()
+    ) {
+      return NextResponse.json(
+        { error: 'Bar Council Enrolment ID does not match this Advocate account.' },
+        { status: 401 }
+      );
+    }
+
+    await saveStoredUser({ ...existing, updatedAt: new Date().toISOString() });
+    const workspace = await recordAdvocateWorkspaceSignIn(existing);
+    const token = issueSessionToken(existing);
+
+    return NextResponse.json({
+      token,
+      user: formatClientUser(existing),
+      workspace,
     });
   }
 
@@ -191,7 +274,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const adminUser = setInitialAdminPasscode(passcode);
+    const adminUser = await setInitialAdminPasscode(passcode);
     const token = issueSessionToken(adminUser);
     return NextResponse.json(
       {
@@ -218,7 +301,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const adminUser = ensureAdminUserRecord();
+    const adminUser = await ensureAdminUserRecord();
     const token = issueSessionToken(adminUser);
     return NextResponse.json({
       token,

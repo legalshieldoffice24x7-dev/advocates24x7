@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getStore, persistStore } from '@/lib/app-store';
 import { computeAutomatedDispatch } from '@/lib/automation-engine';
+import { findEmergencyCaseByRef, updateEmergencyCaseRecord } from '@/lib/db-sync';
 import { verifySessionBearerToken } from '@/lib/server-auth';
 import { FIELD_LIMITS, generateCaseRef, sanitizeString, VALID_ID_REGEX } from '@/lib/validation';
 
@@ -44,13 +45,13 @@ export async function POST(req: NextRequest) {
   let applyError: string | null = null;
 
   if (apply && caseRef && VALID_ID_REGEX.test(caseRef)) {
+    const target = await findEmergencyCaseByRef(caseRef);
     if (caller.role !== 'coordinator' && caller.role !== 'admin') {
       applyError = 'Caller lacks coordinator/admin permission to apply dispatch directly.';
-    } else if (!store.emergencyCases[caseRef]) {
+    } else if (!target) {
       applyError = 'Unable to update target emergency case.';
     } else {
       const now = new Date().toISOString();
-      const target = store.emergencyCases[caseRef];
       target.status = recommendation.suggestedStatus;
       target.assignedAdvocateId = recommendation.recommendedAdvocate.id;
       target.assignedAdvocateName = sanitizeString(
@@ -73,6 +74,8 @@ export async function POST(req: NextRequest) {
         ),
         createdAt: now,
       });
+
+      await updateEmergencyCaseRecord(target);
 
       const logId = generateCaseRef('AUT');
       store.automationLogs[logId] = {

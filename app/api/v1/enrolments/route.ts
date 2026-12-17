@@ -4,6 +4,7 @@ import {
   ADVOCATE_ENROLMENT_STATUSES,
   AdvocateEnrolmentStatus,
 } from '@/lib/advocates-data';
+import { findStoredUserByUid, saveStoredUser } from '@/lib/db-sync';
 import { getStore, persistStore, sortDescByCreatedAt } from '@/lib/app-store';
 import { verifySessionBearerToken } from '@/lib/server-auth';
 import {
@@ -208,12 +209,13 @@ export async function PATCH(req: NextRequest) {
 
   if (status === 'APPROVED & ACTIVE') {
     const advocateProfileId = ADVOCATES[0].id;
-    const targetUser = store.users[enrolment.userId];
+    const targetUser = (await findStoredUserByUid(enrolment.userId)) || store.users[enrolment.userId];
     if (targetUser) {
       targetUser.role = 'advocate';
       targetUser.linkedAdvocateId = advocateProfileId;
       targetUser.barCouncilId = sanitizeString(enrolment.barCouncilId, FIELD_LIMITS.BAR_ID_MAX);
       targetUser.updatedAt = now;
+      await saveStoredUser(targetUser);
     }
 
     const logId = generateCaseRef('AUT');

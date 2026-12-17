@@ -74,14 +74,43 @@ export function sanitizeString(value: string, maxLen: number): string {
   return value.trim().slice(0, maxLen);
 }
 
+// 32-character unambiguous alphabet (omits look-alike 0, O, 1, I, L) for verbal/WhatsApp readability.
+// Length is an exact power of 2 (32 = 2^5) so bitwise masking (& 31) introduces zero modulo bias.
+const READABLE_CASE_REF_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+/**
+ * Generates a human-readable, cryptographically random reference ID:
+ *   LS-<PREFIX>-<YYMMDD>-<8-CHAR-CRYPTO-SUFFIX>
+ *
+ * Uses Web Crypto API (`globalThis.crypto.getRandomValues`) so the helper runs
+ * identically inside Next.js Client Components and Node.js API Route Handlers.
+ * Callers persisting to MongoDB should still pair this with a unique index check.
+ */
 export function generateCaseRef(
-  prefix: 'EMG' | 'CON' | 'DOC' | 'AI' | 'ADV' | 'AUT' | 'WHK' | 'SES' | 'ACD'
+  prefix: 'EMG' | 'CON' | 'DOC' | 'AI' | 'ADV' | 'AUT' | 'WHK' | 'SES' | 'ACD',
+  suffixLength = 8
 ): string {
   const now = new Date();
   const datePart = `${now.getFullYear().toString().slice(-2)}${String(
     now.getMonth() + 1
   ).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
-  const randomPart = Math.random().toString(36).substring(2, 7).toUpperCase();
+
+  const randomBytes = new Uint8Array(suffixLength);
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(randomBytes);
+  } else {
+    // Fallback only if executed in a legacy runtime lacking Web Crypto
+    for (let i = 0; i < suffixLength; i++) {
+      randomBytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+
+  let randomPart = '';
+  for (let i = 0; i < suffixLength; i++) {
+    // Masking with 31 (0x1F) maps 0..255 uniformly onto 0..31 without modulo bias
+    randomPart += READABLE_CASE_REF_ALPHABET[randomBytes[i] & 31];
+  }
+
   return `LS-${prefix}-${datePart}-${randomPart}`;
 }
 

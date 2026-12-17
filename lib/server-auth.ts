@@ -4,9 +4,9 @@ import { NextRequest } from 'next/server';
 import {
   ADMIN_OPERATIONS_EMAIL,
   getStore,
-  persistStore,
   StoredUser,
 } from '@/lib/app-store';
+import { findStoredUserByUid, saveStoredUser } from '@/lib/db-sync';
 import { UserRole } from '@/lib/validation';
 
 declare global {
@@ -87,13 +87,13 @@ export function verifyAdminPasscode(passcode: string): boolean {
   return verifyPassword(passcode, store.adminPasswordHash);
 }
 
-export function setInitialAdminPasscode(passcode: string): StoredUser {
+export async function setInitialAdminPasscode(passcode: string): Promise<StoredUser> {
   const store = getStore();
   store.adminPasswordHash = hashPassword(passcode);
 
   const adminUid = 'usr_ops_admin';
   const now = new Date().toISOString();
-  const existing = store.users[adminUid];
+  const existing = (await findStoredUserByUid(adminUid)) || store.users[adminUid];
   const adminUser: StoredUser = existing
     ? {
         ...existing,
@@ -113,17 +113,17 @@ export function setInitialAdminPasscode(passcode: string): StoredUser {
         createdAt: now,
         updatedAt: now,
       };
-  store.users[adminUid] = adminUser;
-  persistStore();
+  await saveStoredUser(adminUser);
   return adminUser;
 }
 
-export function ensureAdminUserRecord(): StoredUser {
+export async function ensureAdminUserRecord(): Promise<StoredUser> {
   const store = getStore();
   const adminUid = 'usr_ops_admin';
   const now = new Date().toISOString();
-  if (!store.users[adminUid]) {
-    store.users[adminUid] = {
+  const existing = (await findStoredUserByUid(adminUid)) || store.users[adminUid];
+  if (!existing) {
+    const adminUser: StoredUser = {
       uid: adminUid,
       displayName: 'Operations Administrator',
       email: ADMIN_OPERATIONS_EMAIL,
@@ -135,9 +135,10 @@ export function ensureAdminUserRecord(): StoredUser {
       createdAt: now,
       updatedAt: now,
     };
-    persistStore();
+    await saveStoredUser(adminUser);
+    return adminUser;
   }
-  return store.users[adminUid];
+  return existing;
 }
 
 export function issueSessionToken(user: StoredUser): string {
@@ -205,8 +206,9 @@ export async function verifySessionBearerToken(
       return null;
     }
 
-    const store = getStore();
-    const record = store.users[payload.sub];
+    // Resolve live user claims from MongoDB/store so role promotions (e.g., client -> advocate)
+    // take effect immediately without waiting for token expiration.
+    const record = await findStoredUserByUid(payload.sub);
     const resolvedRole: UserRole =
       record?.role ||
       (payload.email?.toLowerCase() === ADMIN_OPERATIONS_EMAIL.toLowerCase()

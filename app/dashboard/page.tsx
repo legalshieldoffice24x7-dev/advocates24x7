@@ -14,10 +14,13 @@ import {
   CheckCircle2,
   ArrowRight,
   Send,
+  UserPlus,
+  AlertCircle,
 } from 'lucide-react';
-import { useAuth } from '@/components/AuthProvider';
+import { AuthUser, useAuth } from '@/components/AuthProvider';
 import { RolePortalNav } from '@/components/RolePortalNav';
 import { PrePortalSessionGate } from '@/components/PrePortalSessionGate';
+import { LANGUAGES_SUPPORTED } from '@/lib/legal-data';
 
 interface EmergencyRecord {
   id: string;
@@ -65,7 +68,23 @@ interface AiEnquiryRecord {
 }
 
 export default function ClientDashboardPage() {
-  const { user, authReady, isAdmin, openSignInModal, signOut, getIdToken } = useAuth();
+  const {
+    user,
+    authReady,
+    isAdmin,
+    setAuthenticatedSession,
+    signOut,
+    getIdToken,
+  } = useAuth();
+
+  // Inline Client Portal Sign-In / Create Account state (shown when unauthenticated)
+  const [clientAuthTab, setClientAuthTab] = useState<'login' | 'register'>('login');
+  const [clientName, setClientName] = useState('');
+  const [clientEmail, setClientEmail] = useState('');
+  const [clientLanguage, setClientLanguage] = useState('English');
+  const [clientPassword, setClientPassword] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authFormError, setAuthFormError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<
     'overview' | 'emergency' | 'consultations' | 'documents' | 'ai'
@@ -86,6 +105,47 @@ export default function ClientDashboardPage() {
   const [feedbackSent, setFeedbackSent] = useState(false);
 
   const uid = user?.uid;
+
+  const handleClientPortalAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthFormError(null);
+    setAuthSubmitting(true);
+    try {
+      const payload =
+        clientAuthTab === 'register'
+          ? {
+              action: 'register',
+              displayName: clientName.trim(),
+              email: clientEmail.trim(),
+              preferredLanguage: clientLanguage,
+              password: clientPassword,
+            }
+          : {
+              action: 'login',
+              email: clientEmail.trim(),
+              password: clientPassword,
+            };
+
+      const res = await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.token || !data.user) {
+        setAuthFormError(data.error || 'Unable to authenticate client account.');
+        return;
+      }
+      setAuthenticatedSession(data.user as AuthUser, String(data.token));
+      setClientPassword('');
+    } catch (err) {
+      setAuthFormError(
+        err instanceof Error ? err.message : 'Unable to reach authentication service.'
+      );
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
 
   const fetchDashboardData = useCallback(async () => {
     const token = await getIdToken();
@@ -292,34 +352,159 @@ export default function ClientDashboardPage() {
     return (
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-6">
         <RolePortalNav />
-        <div className="max-w-3xl p-8 rounded-xl bg-white border border-slate-200 space-y-6">
-          <div className="space-y-2">
-            <p className="text-xs font-semibold text-slate-500">
-              Confidential Client Case Management Portal
-            </p>
-            <h1 className="text-3xl font-bold text-slate-950">
-              Access Your Private Legal Case Records
-            </h1>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              Sign in securely to view your Emergency Assistance History, scheduled consultations,
-              assigned advocate details, document drafting requests, receipts, notifications, and
-              protected case communications. Confidential client records remain strictly separated
-              from general website enquiries.
-            </p>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          <div className="lg:col-span-6 p-8 rounded-xl bg-white border border-slate-200 space-y-5">
+            <div className="space-y-2">
+              <p className="text-xs font-semibold text-slate-500">
+                Confidential Client Case Management Portal
+              </p>
+              <h1 className="text-3xl font-bold text-slate-950">
+                Access Your Private Legal Case Records
+              </h1>
+              <p className="text-sm text-slate-600 leading-relaxed">
+                Create a client account or sign in securely to view your Emergency Assistance
+                History, scheduled consultations, assigned advocate details, document drafting
+                requests, receipts, and protected case communications.
+              </p>
+            </div>
+            <ul className="space-y-2 text-xs text-slate-700 pt-2">
+              <li className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                Track 24×7 Emergency Case IDs and live Operations Control Room updates
+              </li>
+              <li className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                Manage consultation bookings, reschedules, and fee receipts
+              </li>
+              <li className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                Review uploaded legal draft records and saved Legal Shield AI triage briefs
+              </li>
+            </ul>
           </div>
-          <button
-            type="button"
-            onClick={() =>
-              openSignInModal({
-                promptMessage:
-                  'Sign in or create your LEGAL SHIELD client account to view private case records.',
-              })
-            }
-            className="inline-flex items-center gap-2 px-5 py-3 bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold rounded-lg transition-colors"
-          >
-            <LogIn className="w-4 h-4" />
-            Sign In to Client Portal
-          </button>
+
+          <div className="lg:col-span-6 p-8 rounded-xl bg-white border border-slate-200 space-y-5">
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-slate-100 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => {
+                  setClientAuthTab('login');
+                  setAuthFormError(null);
+                }}
+                className={`py-2.5 rounded-md transition-colors ${
+                  clientAuthTab === 'login'
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-950'
+                }`}
+              >
+                Client Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setClientAuthTab('register');
+                  setAuthFormError(null);
+                }}
+                className={`py-2.5 rounded-md transition-colors ${
+                  clientAuthTab === 'register'
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-950'
+                }`}
+              >
+                Create Client Account
+              </button>
+            </div>
+
+            <form onSubmit={handleClientPortalAuth} className="space-y-4">
+              {clientAuthTab === 'register' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-slate-800">
+                      Full Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      value={clientName}
+                      onChange={(e) => setClientName(e.target.value)}
+                      placeholder="e.g., Rohan Verma"
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-slate-800">
+                      Preferred Language
+                    </label>
+                    <select
+                      value={clientLanguage}
+                      onChange={(e) => setClientLanguage(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
+                    >
+                      {LANGUAGES_SUPPORTED.map((lang) => (
+                        <option key={lang} value={lang}>
+                          {lang}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-800">
+                  Email Address *
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={clientEmail}
+                  onChange={(e) => setClientEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-800">
+                  Password {clientAuthTab === 'register' ? '(min 8 chars)' : ''} *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={clientAuthTab === 'register' ? 8 : 1}
+                  value={clientPassword}
+                  onChange={(e) => setClientPassword(e.target.value)}
+                  placeholder="Enter password"
+                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+              </div>
+
+              {authFormError && (
+                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{authFormError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authSubmitting}
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold rounded-lg transition-colors disabled:opacity-50"
+              >
+                {clientAuthTab === 'register' ? (
+                  <UserPlus className="w-4 h-4" />
+                ) : (
+                  <LogIn className="w-4 h-4" />
+                )}
+                {authSubmitting
+                  ? 'Verifying...'
+                  : clientAuthTab === 'register'
+                  ? 'Create Client Account & Enter Portal'
+                  : 'Sign In to Client Portal'}
+              </button>
+            </form>
+          </div>
         </div>
       </div>
     );

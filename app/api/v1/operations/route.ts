@@ -6,6 +6,13 @@ import {
   persistStore,
   sortDescByCreatedAt,
 } from '@/lib/app-store';
+import {
+  findStoredUserByUid,
+  listAllStoredUsers,
+  listEmergencyCases,
+  saveStoredUser,
+  syncAdvocateWorkspaceDutyStatus,
+} from '@/lib/db-sync';
 import { DEFAULT_AUTOMATION_RULES } from '@/lib/automation-engine';
 import { validateSafeHttpsWebhookUrl, verifySessionBearerToken } from '@/lib/server-auth';
 import {
@@ -45,9 +52,13 @@ export async function GET(req: NextRequest) {
   const rules = Object.values(store.automationRules).sort(
     (a, b) => a.priorityOrder - b.priorityOrder
   );
+  const [cases, allUsers] = await Promise.all([
+    listEmergencyCases({ scope: 'all' }),
+    isAdmin ? listAllStoredUsers() : Promise.resolve([]),
+  ]);
 
   return NextResponse.json({
-    cases: sortDescByCreatedAt(Object.values(store.emergencyCases)).slice(0, 50),
+    cases,
     advocateStatuses: store.advocateStatuses,
     enrolments: sortDescByCreatedAt(Object.values(store.advocateEnrolments)).slice(0, 30),
     consultations: sortDescByCreatedAt(Object.values(store.consultations)).slice(0, 30),
@@ -64,7 +75,7 @@ export async function GET(req: NextRequest) {
       40
     ),
     users: isAdmin
-      ? Object.values(store.users).map((u) => ({
+      ? allUsers.map((u) => ({
           uid: u.uid,
           displayName: u.displayName,
           email: u.email,
@@ -126,17 +137,17 @@ export async function POST(req: NextRequest) {
       160
     );
 
-    store.advocateStatuses[advocateId] = {
+    const nextStatus = {
       advocateId,
       availableNow,
       locationConsent,
       serviceAreaNote,
       updatedAt: now,
     };
-    persistStore();
+    await syncAdvocateWorkspaceDutyStatus(nextStatus);
     return NextResponse.json({
       updated: true,
-      advocateStatus: store.advocateStatuses[advocateId],
+      advocateStatus: nextStatus,
     });
   }
 
@@ -154,9 +165,10 @@ export async function POST(req: NextRequest) {
     const linkedAdvocateId =
       typeof body.linkedAdvocateId === 'string' ? body.linkedAdvocateId.trim() : '';
 
+    const targetUser = await findStoredUserByUid(targetUid);
     if (
       !targetUid ||
-      !store.users[targetUid] ||
+      !targetUser ||
       !USER_ROLES.some((r) => r.value === nextRole)
     ) {
       return NextResponse.json(
@@ -165,7 +177,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const targetUser = store.users[targetUid];
     if (
       targetUser.email.toLowerCase() === ADMIN_OPERATIONS_EMAIL.toLowerCase() &&
       nextRole !== 'admin'
@@ -185,6 +196,7 @@ export async function POST(req: NextRequest) {
     targetUser.linkedAdvocateId = chosenAdv ? chosenAdv.id : '';
     targetUser.barCouncilId = chosenAdv ? chosenAdv.barCouncilId : '';
     targetUser.updatedAt = now;
+    await saveStoredUser(targetUser);
 
     const logId = generateCaseRef('AUT');
     store.automationLogs[logId] = {
